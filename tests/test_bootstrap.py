@@ -284,5 +284,55 @@ class RecordedStateTests(BootstrapCase):
         self.assertIn(str(game), out)
 
 
+class AlternateSpellingTests(BootstrapCase):
+    """The game folder named in a different spelling than
+    the one the program's own location resolves to. On
+    Windows this is the short 8.3 form of a folder (the
+    spelling $env:TEMP carries, RUNNER~1 for the user
+    folder) against its long form; here a path through a
+    link stands in for it, the same class of difference.
+    The bootstrap must still fire: a spelling difference
+    is not a different folder. This is the failure the
+    first Windows build of the reworked workflow hit,
+    where the deployed sync ran, reported no mods, and
+    wrote no record at all."""
+
+    def alias_for(self, game):
+        alias = self.tmp / "game-alias"
+        try:
+            alias.symlink_to(game, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create a folder link here")
+        return alias
+
+    def test_same_recorded_path_accepts_another_spelling(self):
+        game = self.make_game()
+        alias = self.alias_for(game)
+        self.assertTrue(firstrun._same_recorded_path(
+            str(game), str(alias)))
+        self.assertTrue(firstrun._same_recorded_path(
+            str(alias), str(game)))
+        self.assertFalse(firstrun._same_recorded_path(
+            str(game), str(self.tmp / "elsewhere")))
+
+    def test_first_sync_bootstraps_through_an_alias(self):
+        game = self.make_game()
+        vanilla = (game / FORGE_REL).read_bytes()
+        deployed = self.deploy(game)
+        self.place_payload(game)
+        alias = self.alias_for(game)
+        rc, out = self.run_cli_captured(
+            ["--game", str(alias), "sync"], deployed)
+        self.assertEqual(rc, 0, out)
+        # the record was written, naming the game folder in
+        # its canonical form, and the payload was applied
+        config = firstrun.read_config(deployed)
+        self.assertIsNotNone(config)
+        self.assertEqual(config["game_dir"],
+                         str(game.resolve()))
+        self.assertNotEqual((game / FORGE_REL).read_bytes(),
+                            vanilla)
+
+
 if __name__ == "__main__":
     unittest.main()

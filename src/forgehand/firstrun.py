@@ -900,9 +900,15 @@ def _same_recorded_path(recorded, current) -> bool:
     """Whether a path written into the config and a path given
     now name the same folder.
 
-    The comparison normalizes the slash direction and drops a
-    trailing slash, so the same folder typed two ways still
-    matches. On Windows it also folds letter case: folders
+    The comparison first puts both paths in their
+    canonical form, so two spellings of one folder (a short
+    8.3 name and its long form, or a path through a link)
+    match: the program's own location comes back resolved,
+    while a folder named on a command line can arrive in
+    whatever spelling the caller had, and a spelling
+    difference must not read as a different folder. It then
+    normalizes the slash direction and drops a trailing
+    slash. On Windows it also folds letter case: folders
     there are not case sensitive, and a game path the user
     types in a different case than the one the record
     holds is the same folder, not a different install. Off
@@ -912,7 +918,12 @@ def _same_recorded_path(recorded, current) -> bool:
     if recorded is None or current is None:
         return recorded is None and current is None
     def norm(value):
-        out = str(value).replace("\\", "/").rstrip("/")
+        text = str(value)
+        try:
+            text = str(Path(text).resolve())
+        except Exception:
+            pass
+        out = text.replace("\\", "/").rstrip("/")
         if sys.platform == "win32":
             out = out.casefold()
         return out
@@ -1290,10 +1301,12 @@ def bootstrap_install(game_dir, forge_relpath=DEFAULT_FORGE,
     placed there by hand or by a Vortex deploy, and this
     only writes the record for them. Refusals come back as
     a SetupResult that is not ok, with a plain words
-    message."""
+    message. The game folder is recorded in its canonical
+    form, so the record names the same folder no matter
+    what spelling the caller used for it."""
     try:
         return _bootstrap_install(
-            Path(game_dir), forge_relpath,
+            Path(game_dir).resolve(), forge_relpath,
             Path(data_dir) if data_dir else None,
             Path(base_dir) if base_dir else program_dir(),
             Path(desktop) if desktop else None)
