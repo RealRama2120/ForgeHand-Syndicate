@@ -82,7 +82,7 @@ jobs:
           if (-not $sources) { throw "no DLL sources were found under src/native" }
           $def = (Get-ChildItem src/native/*.def | Select-Object -First 1).FullName
           if (-not $def) { throw "no .def file was found under src/native" }
-          cl /nologo /LD /O2 /W4 /WX /Fe:dxgi.dll $sources /link /DEF:$def
+          cl /nologo /LD /O2 /W4 /WX /Fe:dxgi.dll $sources /link /DEF:$def user32.lib
           if ($LASTEXITCODE -ne 0) { throw "the dxgi.dll build failed" }
           Get-Item dxgi.dll
 
