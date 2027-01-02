@@ -12,20 +12,21 @@ project does not copy that approach.
 
 ## What the handler does
 
-- Runs at game launch, and only then. A one time setup puts a
-  small launcher file in the game folder and points the game's
-  own desktop shortcut at it, keeping its name and icon; the
-  launcher checks the mods folder, rebuilds or restores only
-  if the mod set changed since the last launch, then starts
-  the game. If the ForgeHand program has been deleted, the
-  launcher removes ForgeHand in two stages: at the first
-  launch it puts the original forges back from their hash
-  checked backups, and at a second launch with the program
-  still missing it puts the shortcut back, deletes
-  ForgeHand's own files (the user's mod files are kept), and
-  removes itself. The plain game starts either way, so the
-  shortcut never dead-ends. Nothing runs in the background
-  between launches.
+- Runs at game launch, and only then. A one time setup
+  installs the ForgeHand program folder and a small proxy
+  file, dxgi.dll, into the game folder; at each launch the
+  game's own loading of that file runs the mod sync first,
+  and the game starts only when the sync succeeds. The sync
+  checks the mods folder and rebuilds or restores only if
+  the mod set changed since the last launch. If the
+  ForgeHand program has been deleted, the same file removes
+  ForgeHand in two stages at the next launches: at the first
+  it puts the original forges back from their hash checked
+  backups, and at a second launch with the program still
+  missing it deletes ForgeHand's own files (the user's mod
+  files are kept) and renames itself out of the way. The
+  plain game starts either way. Nothing runs in the
+  background between launches.
 - Builds merged `.forge` files from your original game files
   plus the current mod set, at resource level, in load order.
   Every forge in the game folder is covered; each payload is

@@ -52,7 +52,8 @@ from forgeprobe.container import ContainerError, DataContainer
 from forgeprobe.forge import Forge, ForgeError
 
 from .handler import (DEFAULT_FORGE, Handler, HandlerError, Refusal,
-                      RestoreResult, RunLock, SyncResult,
+                      RestoreResult, RunLock, RunLockHeldError,
+                      SyncResult,
                       backup_path_for, clear_cleanup_absence,
                       default_data_dir, expand_sources, forge_key,
                       parse_payload_name, sha256_file)
@@ -512,10 +513,17 @@ class MultiForgeSync:
         that had to happen failed, the result is not ok and the
         caller should not launch the game."""
         # A sync means the program ran, so any absence the
-        # launcher marked is over.
+        # the DLL marked is over.
         clear_cleanup_absence(self.data_dir)
         try:
             release = self._acquire_run_lock()
+        except RunLockHeldError as e:
+            message = str(e) or e.__class__.__name__
+            self._log("another ForgeHand sync is already "
+                      "running, so this sync is standing "
+                      f"down: {message}")
+            return SyncResult(False, "none", message,
+                              already_running=True)
         except Exception as e:
             message = str(e) or e.__class__.__name__
             self._log(f"sync failed: {message}")
@@ -637,7 +645,7 @@ class MultiForgeSync:
         unreadable.
         """
         # A restore means the program ran, so any absence the
-        # launcher marked is over.
+        # the DLL marked is over.
         clear_cleanup_absence(self.data_dir)
         try:
             release = self._acquire_run_lock()

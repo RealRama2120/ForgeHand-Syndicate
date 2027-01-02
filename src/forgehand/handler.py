@@ -24,8 +24,8 @@ Design rules, in the order they are enforced:
   ForgeHand put in place. Anything else means something outside
   ForgeHand changed the file (a game update or repair through the
   store client is the usual cause), and apply and restore refuse
-  rather than write over it. The launcher's self-removal works to
-  the same rule.
+  rather than write over it. The removal path in dxgi.dll works
+  to the same rule.
 - Runs take turns through a lock file in the data folder, so two
   ForgeHand runs cannot work on the same data folder at once.
 - On any failure the game files are left exactly as they were (or
@@ -53,6 +53,15 @@ DEFAULT_FORGE = "dlc_14/DataPC_14_dlc.forge"
 JOURNAL_NAME = "journal.json"
 LOG_NAME = "forgehand.log"
 CLEANUP_NAME = "cleanup.json"
+# The cleanup record's format version. Version 1 was the
+# 1.x record, which carried the shortcut wiring fields.
+# Version 2 is the 2.0.0 record: it carries the install
+# fields (program folder, the installed DLL and its hash)
+# and no shortcut fields, and the forge entries are the
+# same shape as version 1. The dxgi.dll checks this field
+# before it trusts the record's shape, so any later shape
+# change has to move the number.
+CLEANUP_RECORD_VERSION = 2
 # The default data folder inside the game folder. It is not
 # called "ForgeHand": on the Vortex route the deployed program
 # folder inside the game folder is named "forgehand", and on
@@ -62,26 +71,32 @@ CLEANUP_NAME = "cleanup.json"
 # cannot collide with the program folder in any case.
 DATA_DIR_NAME = "ForgeHandData"
 LEGACY_DATA_DIR_NAME = "ForgeHand"
-# The launcher leaves this file in the data folder on the
-# first launch where the ForgeHand program is missing, and
-# only finishes the removal (deleting ForgeHand's own files
-# and itself) on a second launch in a row where the program
-# is still missing. A routine Vortex purge, or an antivirus
-# quarantine of the program file, therefore restores the
-# game to vanilla but does not wipe the install. Any run of
-# the program itself clears the mark again.
+# The dxgi.dll in the game folder leaves this file in the
+# data folder on the first launch where the ForgeHand
+# program is missing, and only finishes the removal
+# (deleting ForgeHand's own files, then renaming itself to
+# dxgi.dll.forgehand-disabled) on a second launch in a row
+# where the program is still missing. A routine Vortex
+# purge, or an antivirus quarantine of the program file,
+# therefore restores the game to vanilla but does not wipe
+# the install. Any run of the program itself clears the
+# mark again.
 ABSENT_MARK_NAME = "cleanup-absent.txt"
 # The run lock: a file in the data folder holding the time it
 # was taken, held by apply, restore and sync while they work.
 # A lock younger than LOCK_STALE_SECONDS counts as held; an
-# older one is stale and may be taken over. The window is two
-# hours, and the holder refreshes the stamp every
-# LOCK_HEARTBEAT_SECONDS while its run is alive, so a takeover
-# only ever lands on a run that is really gone, never on a
-# slow one still working through a very large forge.
+# older one is stale and may be taken over. The holder
+# refreshes the stamp every LOCK_HEARTBEAT_SECONDS while its
+# run is alive, and the stale window is four heartbeats:
+# twenty minutes without a refresh means the run is really
+# gone, so a takeover only ever lands on a dead run, never
+# on a slow one still working through a very large forge.
+# The window used to be two hours; with the dxgi.dll turning
+# every failed sync into a stopped launch, a crashed run
+# would have locked the game out for that whole stretch.
 LOCK_NAME = "forgehand.lock"
-LOCK_STALE_SECONDS = 2 * 60 * 60
 LOCK_HEARTBEAT_SECONDS = 5 * 60
+LOCK_STALE_SECONDS = 4 * LOCK_HEARTBEAT_SECONDS
 # Pauses between retries when a file copy, swap or hash read
 # meets a sharing lock (an antivirus scan, or the store client
 # holding the forge open for a moment). The pauses add up to
@@ -93,6 +108,22 @@ _STEM_RE = re.compile(r"^(\d+)_-_(.+)$")
 
 class HandlerError(Exception):
     pass
+
+
+class RunLockHeldError(HandlerError):
+    """The run lock is held by a live run.
+
+    Raised only by RunLock.acquire, and only for the one
+    case where the lock file holds a fresh stamp: another
+    run is in progress right now. Every other way of
+    failing to take the lock (a folder in its place, an
+    unreadable file, racers repeatedly arriving first) is
+    a plain HandlerError. The sync command tells the two
+    apart through this type: a live holder means a sync is
+    already running, so a second sync stands down instead
+    of counting as a failure. A stale lock never raises
+    this: it is taken over and the run goes ahead.
+    """
 
 
 def sha256_file(path) -> str:
@@ -190,6 +221,11 @@ class SyncResult:
     message: str
     conflicts: list = field(default_factory=list)
     refused: list = field(default_factory=list)
+    # True only when the sync never started because the
+    # run lock is held by a live run: another sync is
+    # already in progress. The sync command maps this one
+    # outcome, and no other failure, to its own exit code.
+    already_running: bool = False
 
 
 class RunLock:
@@ -241,9 +277,20 @@ class RunLock:
                              os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 stamp = self._read_stamp()
+                if stamp is not None:
+                    # A stamp more than a small skew allowance
+                    # in the future is clamped to now before
+                    # it is aged, the same rule the dxgi.dll
+                    # applies: a clock set forward during a
+                    # run, or a hand edited lock file, must
+                    # not make a lock fresh forever.
+                    now = time.time()
+                    if stamp - now > 60:
+                        stamp = now
                 if stamp is not None and \
                         time.time() - stamp < LOCK_STALE_SECONDS:
-                    raise HandlerError(self._blocked_message(stamp))
+                    raise RunLockHeldError(
+                        self._blocked_message(stamp))
                 # Stale, or unreadable with an old modification
                 # time: take it over and retry the atomic
                 # create, so a racer doing the same cannot
@@ -374,21 +421,62 @@ def backup_path_for(data_dir, forge_relpath: str) -> Path:
         _forge_file_stem(forge_relpath) + ".vanilla")
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _hash_shape_ok(value, allow_empty) -> bool:
+    """Whether a hash field holds the shape the cleanup
+    record's reader requires: a string of exactly 64 hex
+    characters, or, when allow_empty is set, the empty
+    string."""
+    if not isinstance(value, str):
+        return False
+    if value == "":
+        return allow_empty
+    return len(value) == 64 and \
+        all(c in _HEX_DIGITS for c in value)
+
+
+def cleanup_entry_valid(entry) -> bool:
+    """Whether one cleanup record forge entry holds the
+    shape the dxgi.dll's parser requires: game_file and
+    backup non-empty strings, vanilla_sha256 exactly 64
+    hex characters, and applied_sha256 a string that is
+    empty or 64 hex characters. The DLL fails the whole
+    record over one entry that breaks the shape, so the
+    writer validates every entry it emits, whether the
+    entry was carried forward from the previous record or
+    rebuilt from a journal, and drops the ones that fail
+    instead of emitting them."""
+    if not isinstance(entry, dict):
+        return False
+    if not isinstance(entry.get("game_file"), str) \
+            or not entry["game_file"]:
+        return False
+    if not isinstance(entry.get("backup"), str) \
+            or not entry["backup"]:
+        return False
+    if not _hash_shape_ok(entry.get("vanilla_sha256"), False):
+        return False
+    if not _hash_shape_ok(entry.get("applied_sha256"), True):
+        return False
+    return True
+
+
 def read_cleanup_record(data_dir):
     """The self-removal record in the data folder, or None.
 
-    The record is what the launcher script in the game folder
-    works from on the day the ForgeHand program itself is
-    deleted (by hand, or by a mod manager removing the deployed
-    files): it says where the vanilla backups are, which hash
-    each restored forge must match, and how the game's shortcut
-    and launch route looked before setup. It lives in the data
-    folder precisely so it survives the program folder being
-    deleted. Setup writes the shortcut and launch fields (see
-    firstrun); the handler keeps the forge list in step with
-    the journals. A record that cannot be read counts as no
-    record: the forge list is rebuilt from the journals on the
-    next handler run.
+    The record is what the dxgi.dll in the game folder works
+    from on the day the ForgeHand program itself is deleted
+    (by hand, or by a mod manager removing the deployed
+    files): per forge it says where the game file and the
+    vanilla backup are, and which hash each restored forge
+    must match. It lives in the data folder precisely so it
+    survives the program folder being deleted. Setup writes
+    the install fields (see firstrun); the handler keeps the
+    forge list in step with the journals. A record that
+    cannot be read counts as no record: the forge list is
+    rebuilt from the journals on the next handler run.
     """
     path = Path(data_dir) / CLEANUP_NAME
     if not path.exists():
@@ -396,7 +484,7 @@ def read_cleanup_record(data_dir):
     try:
         # Bytes and an explicit decode, never text mode: text
         # mode translates line endings on some systems, and
-        # this file's exact format is part of the launcher's
+        # this file's exact format is part of the dxgi.dll's
         # text format (see write_cleanup_record).
         data = json.loads(path.read_bytes().decode("utf-8"))
     except (OSError, ValueError):
@@ -411,7 +499,7 @@ def cleanup_record_damage(data_dir):
     readable. A record that exists but does not parse is
     damage worth a log line: read_cleanup_record treats it as
     no record, which would otherwise quietly drop the
-    shortcut and launch fields setup wrote into it.
+    install fields setup wrote into it.
     """
     path = Path(data_dir) / CLEANUP_NAME
     if not path.exists():
@@ -449,14 +537,18 @@ def _fsync(path) -> None:
 
 
 def write_cleanup_record(data_dir, record) -> None:
-    # The launcher script reads this file as plain text with a
-    # small scanner that looks for "key": "value" exactly as
-    # json.dumps with indent=2 writes it, and walks each forge
-    # entry's fields in the order _refresh_cleanup_record
-    # builds them (game_file, backup, vanilla_sha256,
-    # applied_sha256). Do not change the formatting or the
-    # field order without changing the launcher to match; the
-    # round trip test in tests/test_setup.py pins both.
+    # The dxgi.dll reads this file with a structural parser:
+    # it checks the top level shape, requires the record
+    # version to be the one it knows, and looks each forge
+    # entry's fields up by name (game_file, backup,
+    # vanilla_sha256, applied_sha256), in any order, with
+    # the hashes validated by shape (vanilla exactly 64 hex
+    # characters, applied empty or 64 hex). Formatting and
+    # field order are not part of the contract; the field
+    # names, the string shapes, the hash shapes and the
+    # version are. Do not change those without changing the
+    # DLL to match; the round trip test in
+    # tests/test_setup.py pins the writer's side of it.
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     path = data_dir / CLEANUP_NAME
@@ -464,11 +556,11 @@ def write_cleanup_record(data_dir, record) -> None:
     if tmp.exists():
         clear_readonly(tmp)
     # newline="" stops text mode translating line endings on
-    # write, so the file the launcher scans holds the same
+    # write, so the file the DLL scans holds the same
     # bytes on every system. ensure_ascii is load bearing,
-    # not a default left in place: the launcher opens this
+    # not a default left in place: the DLL opens this
     # file as system ANSI text, so a non-ASCII path has to
-    # travel as a \uXXXX escape, which the launcher's scanner
+    # travel as a \uXXXX escape, which the DLL's scanner
     # decodes, rather than as raw UTF-8 bytes it would read
     # as other letters.
     tmp.write_text(json.dumps(record, indent=2,
@@ -517,10 +609,10 @@ def default_data_dir(game_dir) -> Path:
 
 
 def clear_cleanup_absence(data_dir) -> None:
-    """Clear the launcher's program-missing mark.
+    """Clear the dxgi.dll's program-missing mark.
 
     The program is running, so the program is by definition
-    not missing: any absence the launcher recorded belongs to
+    not missing: any absence the DLL recorded belongs to
     a stretch that has now ended. Best effort; a mark that
     cannot be removed must never fail the work at hand.
     """
@@ -664,39 +756,57 @@ class Handler:
         """Keep the cleanup record's forge list in step with
         the journals in the data folder.
 
-        The launcher script uses that list, and nothing else,
+        The dxgi.dll uses that list, and nothing else,
         to put every touched forge back if the ForgeHand
         program is deleted. Best effort: a record that cannot
         be written must never fail the work the journal write
         belongs to, so failures are only logged. Fields setup
-        owns (shortcut, launch route) are preserved as they
-        are; only the forge list is rebuilt here.
+        owns (the install record) are preserved as they are;
+        only the forge list is rebuilt here.
         """
         try:
             # The handler only runs while the program exists,
-            # so any absence the launcher marked has ended.
+            # so any absence the DLL marked has ended.
             clear_cleanup_absence(self.data_dir)
             damage = cleanup_record_damage(self.data_dir)
             if damage is not None:
                 self.log("the cleanup record is damaged and "
                          f"cannot be read ({damage}); it is "
                          "being rebuilt from the journals, and "
-                         "any shortcut details setup recorded "
+                         "any install details setup recorded "
                          "in it are lost")
             record = read_cleanup_record(self.data_dir) or {}
-            record.setdefault("version", 1)
+            # This writer writes the 2.0.0 record shape, so
+            # it stamps the 2.0.0 record version even over a
+            # record a 1.x install left behind.
+            record["version"] = CLEANUP_RECORD_VERSION
             record.setdefault("game_dir", str(self.game_dir))
             record.setdefault("data_dir", str(self.data_dir))
             # What the record already says about each forge,
             # kept aside before the list is rebuilt. A forge
             # whose journal cannot be read keeps its previous
-            # entry: dropping it would leave the launcher
+            # entry: dropping it would leave the DLL
             # unable to put that forge back if the program is
             # deleted, which is the one thing the record
             # exists for.
             previous = {}
             for entry in record.get("forges") or []:
                 if isinstance(entry, dict) and entry.get("forge"):
+                    if not cleanup_entry_valid(entry):
+                        # A carried entry the DLL's parser
+                        # would fail the whole record over is
+                        # dropped here, with a log line naming
+                        # the forge, instead of being emitted
+                        # again by every refresh.
+                        self.log(
+                            "the cleanup record entry for "
+                            f"{entry['forge']} is damaged (its "
+                            "game file, backup or hashes do not "
+                            "hold the shapes the record "
+                            "requires), so it was dropped from "
+                            "the record; that forge keeps its "
+                            "journal and its backup")
+                        continue
                     previous[forge_key(entry["forge"])] = entry
             # Journals are keyed by the folded forge identity:
             # two journal files naming the same forge in
@@ -718,17 +828,24 @@ class Handler:
                 vanilla = journal.get("vanilla_sha256")
                 if not rel or not vanilla:
                     continue
-                # Field order in each entry is part of the
-                # launcher's text format (see
-                # write_cleanup_record). applied_sha256 is
-                # always a string, empty when no build is in
-                # place, so the launcher's scanner finds the
-                # key in every entry: the cleanup restores a
-                # forge only when the game file still holds
-                # the vanilla bytes or exactly this build,
-                # and leaves a file that matches neither
-                # (a game update or repair) untouched.
-                by_key[forge_key(rel)] = {
+                # The DLL's parser looks each entry's fields
+                # up by name, in any order (see
+                # write_cleanup_record); what it pins is the
+                # shape: applied_sha256 is always a string,
+                # empty when no build is in place, so the key
+                # is present in every entry: the cleanup
+                # restores a forge only when the game file
+                # still holds the vanilla bytes or exactly
+                # this build, and leaves a file that matches
+                # neither (a game update or repair) untouched.
+                # A journal whose values break that shape (a
+                # damaged or hand edited journal) produces no
+                # entry at all: emitting it would make the
+                # DLL fail the whole record, so the forge is
+                # dropped from the record with a log line
+                # naming it, and its journal and backup are
+                # kept.
+                entry = {
                     "forge": rel,
                     "game_file": str(self.game_dir / Path(rel)),
                     "backup": str(backup_path_for(self.data_dir,
@@ -737,49 +854,26 @@ class Handler:
                     "applied_sha256":
                         journal.get("applied_sha256") or "",
                     "state": journal.get("state") or ""}
+                if not cleanup_entry_valid(entry):
+                    self.log(
+                        f"the journal for {rel} holds values "
+                        "that do not fit the cleanup record's "
+                        "shapes (its hashes are not 64 hex "
+                        "characters), so no record entry was "
+                        "written for that forge; its journal "
+                        "and its backup were kept")
+                    continue
+                by_key[forge_key(rel)] = entry
             # Forges no readable journal accounted for keep
             # the entry the record already had (see above).
             for key, entry in previous.items():
                 by_key.setdefault(key, entry)
             record["forges"] = list(by_key.values())
             write_cleanup_record(self.data_dir, record)
-            self._refresh_launcher_record(record)
         except Exception as e:
             try:
                 self.log("the cleanup record could not be "
                          f"updated: {e}")
-            except Exception:
-                pass
-
-    def _refresh_launcher_record(self, record) -> None:
-        """Keep the cleanup record copy embedded in the
-        launcher in step with the record file.
-
-        The embedded copy is the fallback the removal works
-        from when the data folder itself is deleted, so it
-        has to carry the same forge list and hashes as the
-        record file. Best effort, like the record refresh
-        itself: the launcher is rewritten only when the file
-        in the game folder is the one setup wrote (it carries
-        the marker), and a failure is logged, never raised.
-        The import is local because firstrun imports this
-        module, so a module level import would go in a
-        circle.
-        """
-        try:
-            from . import firstrun
-            launcher = self.game_dir / firstrun.LAUNCHER_NAME
-            if not launcher.is_file() \
-                    or not firstrun._has_launcher_marker(launcher):
-                return
-            firstrun._write_launcher(
-                self.game_dir, firstrun.program_dir(),
-                self.data_dir, record=record)
-        except Exception as e:
-            try:
-                self.log("the copy of the cleanup record in "
-                         "the launcher could not be updated: "
-                         f"{e}")
             except Exception:
                 pass
 
@@ -886,6 +980,16 @@ class Handler:
                 if tmp.exists():
                     clear_readonly(tmp)
                 shutil.copyfile(src, tmp)
+                # The copy is forced to disk before the
+                # replace: without this the swap can be
+                # renamed into place while its bytes are
+                # still only in the page cache, and a power
+                # cut leaves a torn forge under a journal
+                # that claims a completed, hash checked swap.
+                # The post-swap hash would have been read
+                # from the same cache, so it proves nothing
+                # about what is on disk until this is done.
+                _fsync(tmp)
                 if dst.exists():
                     clear_readonly(dst)
                 os.replace(tmp, dst)
@@ -1033,7 +1137,7 @@ class Handler:
         cause. Building from the old backup over it, or putting
         the old vanilla back, would silently undo that change,
         so the run stops and the file is left exactly as it
-        was. The launcher's self-removal already works to this
+        was. The removal path in dxgi.dll already works to this
         rule; the handler now does too.
         """
         vanilla = journal.get("vanilla_sha256")
@@ -1303,6 +1407,13 @@ class Handler:
         journal["state"] = "applying"
         journal["pending_sha256"] = built_hash
         self._write_journal(journal)
+        # The unknown-bytes check runs again, immediately
+        # before the swap: the build above can take minutes,
+        # and a game update or repair landing in that window
+        # must not be overwritten by a build made from the old
+        # backup. The check at the top of the run cannot see
+        # a change that had not happened yet.
+        self._refuse_unknown_bytes(journal)
         try:
             self._install_file(build_path, self.forge_path)
         except OSError as e:
@@ -1378,6 +1489,11 @@ class Handler:
         journal["state"] = "restoring"
         journal["pending_sha256"] = vanilla_hash
         self._write_journal(journal)
+        # The unknown-bytes check runs again, immediately
+        # before the swap, for the same reason as in apply:
+        # a game update or repair that landed after the check
+        # at the top of this run must not be put back over.
+        self._refuse_unknown_bytes(journal)
         try:
             self._install_file(self.backup_path, self.forge_path)
         except OSError as e:
@@ -1446,11 +1562,18 @@ class Handler:
 
     def _run_sync(self, sources) -> SyncResult:
         # A sync means the program ran, so any absence the
-        # launcher marked is over, even when this sync turns
+        # the DLL marked is over, even when this sync turns
         # out to have nothing to do and writes no journal.
         clear_cleanup_absence(self.data_dir)
         try:
             release = self._acquire_lock()
+        except RunLockHeldError as e:
+            message = str(e) or e.__class__.__name__
+            self.log("another ForgeHand sync is already "
+                     "running, so this sync is standing "
+                     f"down: {message}")
+            return SyncResult(False, "none", message,
+                              already_running=True)
         except Exception as e:
             message = str(e) or e.__class__.__name__
             self.log(f"sync failed: {message}")

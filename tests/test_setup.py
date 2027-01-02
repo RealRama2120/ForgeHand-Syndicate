@@ -1,13 +1,15 @@
 """Tests for the first run setup (forgehand.firstrun) and for
 the CLI filling in the game folder from the setup record.
 
-Everything runs in temporary folders: a fake program folder, a
-fake desktop, and fake game folders. Reading and editing real
-Windows shortcuts is replaced with a stand-in that keeps the
-shortcut properties in a dict and writes a marker file, because
-the real functions only work on Windows; everything else in
-setup runs for real, including the launcher script written
-into the game folder and the internet shortcut (.url) handling.
+Everything runs in temporary folders: a fake program folder
+(with a stand-in dxgi.dll next to it, as in the release zip),
+a fake desktop, and fake game folders. A 2.0 setup never
+touches a shortcut; the shortcut stand-in (a dict of
+properties plus a marker file, because the real functions
+only work on Windows) exists for the 1.x migration tests,
+which plant a wired shortcut and check that setup puts the
+original back byte for byte. Everything else in setup runs
+for real.
 """
 import hashlib
 import io
@@ -19,6 +21,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import types
 import unittest
 from contextlib import redirect_stdout
@@ -33,7 +36,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from forgehand import firstrun
 from forgehand import cli as fh_cli
 from forgehand.cli import main as cli_main
-from forgehand.handler import SyncResult
+from forgehand.handler import (LOCK_NAME, LOCK_STALE_SECONDS,
+                               RunLock, SyncResult)
 
 FORGE_REL = "dlc_14/DataPC_14_dlc.forge"
 GAME_LINK_NAME = firstrun.GAME_SHORTCUT_STEM + ".lnk"
@@ -288,58 +292,6 @@ class VersionAgreementTests(unittest.TestCase):
             forgehand.__version__)
 
 
-class CertutilOutputTests(unittest.TestCase):
-    """The CleanupHash parsing rule, as expressed in the
-    Python port in test_cleanup_sim, pinned against sample
-    certutil outputs: the standard success text, the older
-    spaced hash line, an uppercase hash, a failure text, and
-    empty output. The same rule is pinned a second time
-    against the CleanupHash body in the generated script
-    itself (LauncherScriptTests), so a script side change
-    cannot slip past by leaving the port alone."""
-
-    HASH = ("ba7816bf8f01cfea414140de5dae2223"
-            "b00361a396177a9cb410ff61f20015ad")
-
-    def parse(self, out):
-        from test_cleanup_sim import cleanup_hash_from_output
-        return cleanup_hash_from_output(out)
-
-    def test_standard_success_output(self):
-        out = ("SHA256 hash of file C:\\Games\\file.forge:\r\n"
-               + self.HASH + "\r\n"
-               "CertUtil: -hashfile command completed "
-               "successfully.\r\n")
-        self.assertEqual(self.parse(out), self.HASH)
-
-    def test_spaced_hash_line(self):
-        spaced = " ".join(
-            self.HASH[i:i + 2]
-            for i in range(0, len(self.HASH), 2))
-        out = ("SHA256 hash of file C:\\Games\\file.forge:\r\n"
-               + spaced + "\r\n"
-               "CertUtil: -hashfile command completed "
-               "successfully.\r\n")
-        self.assertEqual(self.parse(out), self.HASH)
-
-    def test_uppercase_hash_is_lowercased(self):
-        out = ("SHA256 hash of file C:\\Games\\file.forge:\r\n"
-               + self.HASH.upper() + "\r\n"
-               "CertUtil: -hashfile command completed "
-               "successfully.\r\n")
-        self.assertEqual(self.parse(out), self.HASH)
-
-    def test_failure_output_has_no_hash(self):
-        out = ("CertUtil: -hashfile command FAILED: "
-               "0x80070002 (WIN32: 2 ERROR_FILE_NOT_FOUND)\r\n"
-               "CertUtil: The system cannot find the file "
-               "specified.\r\n")
-        self.assertEqual(self.parse(out), "")
-
-    def test_empty_output_has_no_hash(self):
-        self.assertEqual(self.parse(""), "")
-
-
 class DesktopDirTests(unittest.TestCase):
     """Where setup looks for the game's shortcut. The desktop
     folder is not always the one under the home folder: on
@@ -471,754 +423,19 @@ class DesktopDirTests(unittest.TestCase):
         fake.CloseKey.assert_called_once()
 
 
-class LauncherScriptTests(unittest.TestCase):
-    """The launcher script is a generated file, so its decision
-    is tested at the level of the text setup writes: which
-    branch runs depends on whether the probe path (the
-    ForgeHand program) is on disk."""
-
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="forgehand-vbs-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.game = self.tmp / "game"
-        self.game.mkdir()
-        self.program = self.tmp / "program" / "forgehand.exe"
-        self.program.parent.mkdir()
-        self.program.write_bytes(b"stand-in program")
-
-    def build_script(self):
-        command = (str(self.program), "")
-        probe = (str(self.program), False)
-        with mock.patch.object(firstrun, "_program_command",
-                               lambda: command), \
-                mock.patch.object(firstrun, "_program_probe",
-                                  lambda: probe):
-            return firstrun.build_launcher_script(
-                self.game, self.tmp / "program")
-
-    def chosen_branch(self, script):
-        """Work out, from the script text and the disk, which
-        branch the launcher would take: the lines between the
-        If and the Else, or the lines between Else and End If."""
-        lines = script.splitlines()
-        if_line = next(i for i, line in enumerate(lines)
-                       if line.startswith("If fso."))
-        else_line = next(i for i, line in enumerate(lines)
-                         if line.strip() == "Else")
-        end_line = next(i for i, line in enumerate(lines)
-                        if i > else_line
-                        and line.strip() == "End If")
-        match = re.search(r'fso\.FileExists\("([^"]+)"\)',
-                          lines[if_line])
-        self.assertIsNotNone(match)
-        if Path(match.group(1)).exists():
-            return lines[if_line + 1:else_line]
-        return lines[else_line + 1:end_line]
-
-    def test_launcher_uses_no_reserved_word_as_a_name(self):
-        """VBScript refuses to compile a script that uses one
-        of its reserved words as a variable name (a variable
-        called sub did exactly that on a real machine: the
-        script host stopped with "Expected identifier" before
-        the launcher ran at all). The suite cannot run the
-        script host here, so it scans every name the generated
-        script declares against the reserved word list."""
-        reserved = {
-            "and", "as", "attribute", "begin", "boolean",
-            "byref", "byval", "byte", "call", "case", "class",
-            "const", "currency", "date", "decimal", "declare",
-            "defbool", "defbyte", "defcur", "defdate",
-            "defdbl", "defint", "deflng", "defobj", "defsng",
-            "defstr", "defvar", "dim", "do", "double", "each",
-            "else", "elseif", "empty", "end", "enum", "eqv",
-            "error", "event", "execute", "exit", "explicit",
-            "false", "for", "friend", "function", "get",
-            "global", "goto", "if", "imp", "implements",
-            "in", "integer", "is", "lbound", "let", "lock",
-            "long", "loop", "me", "mod", "new", "next", "not",
-            "nothing", "null", "object", "on", "option", "or",
-            "preserve", "private", "property", "public",
-            "raiseevent", "redim", "rem", "resume", "select",
-            "set", "shared", "single", "static", "step",
-            "stop", "string", "sub", "then", "to", "true",
-            "type", "ubound", "until", "variant", "wend",
-            "while", "with", "withevents", "xor",
-        }
-        names = set()
-        for line in self.build_script().splitlines():
-            dim = re.match(r"\s*Dim\s+(.+)$", line)
-            if dim:
-                for part in dim.group(1).split(","):
-                    names.add(part.strip().split("(")[0].strip())
-            each = re.match(r"\s*For Each\s+(\w+)\s+In\b", line)
-            if each:
-                names.add(each.group(1))
-            func = re.match(
-                r"\s*(?:Function|Sub)\s+(\w+)\s*\(([^)]*)\)",
-                line)
-            if func:
-                names.add(func.group(1))
-                for part in func.group(2).split(","):
-                    if part.strip():
-                        names.add(part.strip())
-        self.assertTrue(names)
-        offenders = sorted(
-            name for name in names
-            if name.lower() in reserved)
-        self.assertEqual(offenders, [])
-
-    def test_launcher_sets_its_folder_only_when_the_program_is_there(self):
-        """The launcher sets its working folder to the folder
-        the program lives in, and the script host raises an
-        error when that folder does not exist. The assignment
-        therefore has to sit inside the branch that runs only
-        when the program probe found the program: ahead of the
-        check it kills the script on exactly the launches the
-        cleanup exists for, with the program folder deleted
-        (seen on a real machine as a script host error at the
-        assignment line, before the cleanup could run)."""
-        lines = self.build_script().splitlines()
-        if_line = next(
-            i for i, line in enumerate(lines)
-            if line.startswith("If fso."))
-        cd_lines = [
-            i for i, line in enumerate(lines)
-            if "CurrentDirectory" in line]
-        self.assertEqual(len(cd_lines), 1)
-        self.assertGreater(cd_lines[0], if_line)
-        run_line = next(
-            i for i, line in enumerate(lines)
-            if "shell.Run" in line)
-        self.assertLess(cd_lines[0], run_line)
-
-    def test_every_assigned_name_is_declared(self):
-        """The launcher runs under Option Explicit, so a name
-        that is assigned but never declared stops the script
-        with "Variable is undefined" the first time that line
-        runs, which for the removal paths means the first
-        launch after the program is deleted. The suite cannot
-        run the script host here, so it checks statically:
-        every name assigned anywhere in the generated script
-        (plain assignments, Set assignments, For and For Each
-        loop variables, assignments after a Then) must be
-        declared in its scope, by a Dim there, by the
-        procedure's parameter list, by a Dim at the top level,
-        or by being a procedure name itself (a function
-        assigns to its own name to return a value)."""
-        lines = self.build_script().splitlines()
-        header = re.compile(
-            r"^(?:Function|Sub)\s+(\w+)\s*(?:\(([^)]*)\))?\s*$")
-        scopes = []  # (params, [lines]) per procedure
-        top = []
-        proc_names = set()
-        current = None
-        for line in lines:
-            m = header.match(line.strip())
-            if m:
-                params = set()
-                if m.group(2):
-                    params = {p.strip().lower()
-                              for p in m.group(2).split(",")
-                              if p.strip()}
-                current = (params, [])
-                scopes.append(current)
-                proc_names.add(m.group(1).lower())
-                continue
-            if line.strip() in ("End Function", "End Sub"):
-                current = None
-                continue
-            (current[1] if current is not None else top).append(
-                line)
-        scopes.insert(0, (set(), top))
-
-        def declared(scope_lines):
-            names = set(proc_names)
-            for line in scope_lines:
-                dim = re.match(r"\s*Dim\s+(.+)$", line)
-                if dim:
-                    for part in dim.group(1).split(","):
-                        names.add(part.strip().split("(")[0]
-                                  .strip().lower())
-            return names
-
-        global_declared = declared(top)
-        problems = []
-        for params, scope_lines in scopes:
-            known = global_declared | declared(scope_lines) \
-                | params
-            for line in scope_lines:
-                assigned = []
-                m = re.match(
-                    r"\s*(?:Set\s+)?([A-Za-z_]\w*)\s*=", line)
-                if m:
-                    assigned.append(m.group(1))
-                m = re.match(
-                    r"\s*For\s+(?:Each\s+)?([A-Za-z_]\w*)"
-                    r"(?:\s+In\b|\s*=)", line)
-                if m:
-                    assigned.append(m.group(1))
-                m = re.search(
-                    r"\bThen\s+(?:Set\s+)?([A-Za-z_]\w*)\s*=",
-                    line)
-                if m:
-                    assigned.append(m.group(1))
-                for name in assigned:
-                    if name.lower() not in known:
-                        problems.append(
-                            f"{name} in: {line.strip()}")
-        self.assertEqual(problems, [])
-
-    def test_top_level_before_the_probe_cannot_throw(self):
-        """Nothing before the program probe may do anything
-        that can fail: there is no error handling at the top
-        level, so a statement that throws there (the working
-        folder assignment did, when the program folder was
-        deleted) stops the launcher before either branch can
-        run. The only executable lines allowed ahead of the
-        probe are the two CreateObject calls for objects that
-        are part of Windows itself. The game start gets the
-        same protection inside its own Sub: starting the game
-        through the recorded route can fail (the Ubisoft
-        protocol unregistered, for one), and a failure there
-        must never surface as a script error, above all not
-        after a removal has already completed."""
-        lines = self.build_script().splitlines()
-        if_line = next(
-            i for i, line in enumerate(lines)
-            if line.startswith("If fso."))
-        ahead = []
-        for line in lines[:if_line]:
-            text = line.strip()
-            if not text or text.startswith("'"):
-                continue
-            if text in ("Option Explicit",) \
-                    or text.startswith("Dim "):
-                continue
-            ahead.append(text)
-        self.assertEqual(ahead, [
-            'Set shell = CreateObject("WScript.Shell")',
-            'Set fso = CreateObject('
-            '"Scripting.FileSystemObject")',
-        ])
-        start = self.function_body(
-            self.build_script(), "Sub ForgeHandStartGame")
-        self.assertLess(
-            next(i for i, line in enumerate(start)
-                 if "On Error Resume Next" in line),
-            next(i for i, line in enumerate(start)
-                 if "ShellExecute" in line))
-
-    def test_cleanup_value_marks_past_the_end_when_not_found(self):
-        """CleanupRun walks the record's forge entries by
-        chaining searches: each lookup hands the next one the
-        position just past the value it found. A lookup that
-        finds nothing must report a position past the end of
-        the text, so the next search finds nothing either and
-        the walk ends. Reporting position 0 instead would
-        restart the walk at the first forge on every pass and
-        the removal would hang in that loop forever, on the
-        first launch after the program was deleted."""
-        body = "\n".join(self.function_body(
-            self.build_script(), "Function CleanupValue"))
-        self.assertIn("endAt = Len(text) + 1", body)
-        self.assertNotIn("endAt = 0", body)
-
-    def function_body(self, script, header):
-        """The lines of one function or sub in the script,
-        from its header line to its End line."""
-        lines = script.splitlines()
-        start = next(i for i, line in enumerate(lines)
-                     if line.startswith(header))
-        end = next(i for i, line in enumerate(lines)
-                   if i > start and line.strip() in (
-                       "End Function", "End Sub"))
-        return lines[start:end + 1]
-
-    def test_script_runs_the_sync_when_the_program_is_there(self):
-        script = self.build_script()
-        self.assertIn(firstrun.LAUNCHER_MARKER, script)
-        branch = self.chosen_branch(script)
-        text = "\n".join(branch)
-        self.assertIn("shell.Run", text)
-        self.assertIn("--game", text)
-        self.assertIn("launch", text)
-        self.assertIn(str(self.program), text)
-        self.assertNotIn("ForgeHandCleanup", text)
-
-    def test_script_falls_back_when_the_program_is_gone(self):
-        script = self.build_script()
-        # the user deletes the ForgeHand program folder (or
-        # Vortex removes the deployed program files)
-        self.program.unlink()
-        branch = self.chosen_branch(script)
-        text = "\n".join(branch)
-        # the fallback branch runs the removal, then starts
-        # the game with whatever launch route it returns
-        self.assertIn("ForgeHandCleanup()", text)
-        self.assertIn("ForgeHandStartGame", text)
-        self.assertNotIn("shell.Run", text)
-        start = "\n".join(self.function_body(
-            script, "Sub ForgeHandStartGame"))
-        self.assertIn("ShellExecute", start)
-        cleanup = "\n".join(self.function_body(
-            script, "Function ForgeHandCleanup"))
-        # the recorded route wins, and the plain Ubisoft
-        # route is the default when there is no record
-        self.assertIn(firstrun.GAME_LAUNCH_URL, cleanup)
-        self.assertIn('"launch_url"', cleanup)
-        # the record it works from sits in the data folder,
-        # not next to the program, so it survives the program
-        # folder being deleted
-        self.assertIn(str(self.game / "ForgeHandData" / "cleanup.json"),
-                      cleanup)
-
-    def test_cleanup_first_absence_restores_and_marks(self):
-        script = self.build_script()
-        cleanup = self.function_body(
-            script, "Function ForgeHandCleanup")
-        run = self.function_body(script, "Sub CleanupRun")
-        text = "\n".join(run)
-
-        def at(lines, needle):
-            return next(i for i, line in enumerate(lines)
-                        if needle in line)
-
-        # the removal runs under a lock, so two launches
-        # cannot run it at once
-        self.assertLess(at(cleanup, "CleanupTakeLock"),
-                        at(cleanup, "CleanupRun text, dataDir"))
-        self.assertIn("cleanup.lock", "\n".join(cleanup))
-        lock = "\n".join(self.function_body(
-            script, "Function CleanupTakeLock"))
-        self.assertIn("DateDiff", lock)
-        # stage one: the forges are restored, the absence is
-        # marked, and the run ends there; the shortcut, the
-        # data folder and the script itself are only touched
-        # on a later launch where the mark is already there
-        self.assertLess(at(run, "CleanupRestoreForge(backup"),
-                        at(run, "CreateTextFile(markPath"))
-        self.assertLess(at(run, "If Not fso.FileExists(markPath)"),
-                        at(run, "CleanupRestoreShortcut(text)"))
-        self.assertLess(at(run, "CleanupRestoreShortcut(text)"),
-                        at(run, "CleanupDeleteState(dataDir, "
-                           "skippedBackups)"))
-        self.assertLess(at(run, "CleanupDeleteState(dataDir, "
-                           "skippedBackups)"),
-                        at(run, "DeleteFile WScript.ScriptFullName"))
-        # a failed restore stops the removal before the mark
-        # and before anything is deleted
-        self.assertLess(at(run, "If failed Then"),
-                        at(run, "CreateTextFile(markPath"))
-        self.assertLess(at(run, "If failed Then"),
-                        at(run, "CleanupRestoreShortcut(text)"))
-
-    def test_cleanup_checks_hashes_around_the_restore_copy(self):
-        script = self.build_script()
-        body = self.function_body(
-            script, "Function CleanupRestoreForge")
-        text = "\n".join(body)
-
-        def at(needle):
-            return next(i for i, line in enumerate(body)
-                        if needle in line)
-
-        # the backup is hashed before it is copied anywhere;
-        # the copy goes to a temp file next to the game file
-        # and is hashed there before the swap; the game file
-        # is hashed again after the swap; the backup itself
-        # is never deleted by the removal
-        self.assertIn('tmp = gameFile & ".forgehand-new"', text)
-        self.assertLess(at("CleanupHash(backup)"),
-                        at("fso.CopyFile backup, tmp"))
-        self.assertLess(
-            at("fso.CopyFile backup, tmp"),
-            at("If CleanupHash(tmp) <> LCase(expected)"))
-        self.assertLess(
-            at("If CleanupHash(tmp) <> LCase(expected)"),
-            at("fso.DeleteFile gameFile"))
-        move = at("fso.MoveFile tmp, gameFile")
-        self.assertTrue(any("CleanupHash(gameFile)" in line
-                            for line in body[move:]))
-        self.assertNotIn("DeleteFile backup", text)
-        # a game file that matches neither the vanilla hash
-        # nor the recorded build is left alone (return code
-        # 2), never overwritten
-        self.assertIn("current <> LCase(applied)", text)
-        self.assertIn("CleanupRestoreForge = 2", text)
-        # every operation in the function runs under its own
-        # error handling, with Err checked after the copies
-        self.assertIn("On Error Resume Next", text)
-        self.assertIn("If Err.Number <> 0 Then Exit Function",
-                      text)
-        # hashing runs certutil directly, never through a
-        # command shell that would parse the file paths
-        hashing = "\n".join(self.function_body(
-            script, "Function CleanupHash"))
-        self.assertIn("certutil -hashfile", hashing)
-        self.assertIn("shell.Exec", hashing)
-        self.assertNotIn("cmd /c", script)
-
-    def test_cleanup_forge_already_vanilla_needs_no_backup(self):
-        """Stage 2 has to be resumable: a removal interrupted
-        after the backups were deleted, with the game file
-        already restored, must still finish on a later launch.
-        CleanupRestoreForge therefore checks the game file
-        against the vanilla hash before it looks at the backup
-        at all, and each failure path names its check in
-        cleanupFailReason, which the removal note quotes."""
-        script = self.build_script()
-        body_lines = self.function_body(
-            script, "Function CleanupRestoreForge")
-        body = "\n".join(body_lines)
-
-        def at(needle):
-            return next(i for i, line in enumerate(body_lines)
-                        if needle in line)
-
-        self.assertLess(at("If current = LCase(expected)"),
-                        at("If Not fso.FileExists(backup)"))
-        self.assertIn('cleanupFailReason = "the backup for a '
-                      'game file is missing"', body)
-        self.assertIn('cleanupFailReason = "a backup did not '
-                      'match its recorded hash"', body)
-        self.assertIn('cleanupFailReason = "a game file could '
-                      'not be checked"', body)
-        run = "\n".join(self.function_body(
-            script, "Sub CleanupRun"))
-        self.assertIn("& cleanupFailReason &", run)
-        self.assertIn('cleanupFailReason = "the removal '
-                      'record is missing a backup entry"', run)
-
-    def test_cleanup_note_only_claims_what_happened(self):
-        """The removal note is assembled from what the stage
-        actually did: the shortcut sentence follows the
-        outcome code from CleanupRestoreShortcut, so a
-        shortcut that was skipped or left alone is never
-        described as put back, and the old unconditional
-        claim is gone from the script."""
-        script = self.build_script()
-        run = "\n".join(self.function_body(
-            script, "Sub CleanupRun"))
-        self.assertIn("shortcutRc = CleanupRestoreShortcut(text)",
-                      run)
-        self.assertIn("If shortcutRc = 1 Then", run)
-        self.assertIn("ElseIf shortcutRc = 2 Then", run)
-        self.assertIn("The game shortcut was put back the way "
-                      "it was.", run)
-        self.assertIn("There was no game shortcut to put back.",
-                      run)
-        self.assertIn("is not the one ForgeHand set up, so it "
-                      "was left as it is.", run)
-        self.assertIn("& forgeNote &", run)
-        self.assertIn("& shortcutNote &", run)
-        self.assertNotIn(
-            "Your original forges and the game shortcut were "
-            "put back, and ForgeHand's own files were deleted.",
-            script)
-
-    def test_cleanup_restores_the_shortcut_from_the_kept_copy(self):
-        script = self.build_script()
-        body_lines = self.function_body(
-            script, "Function CleanupRestoreShortcut")
-        body = "\n".join(body_lines)
-        # the function defaults to failure (0) and reports an
-        # outcome code: 1 restored, 2 nothing to put back,
-        # 3 the file at the recorded place is not ForgeHand's
-        # wired shortcut and was left alone
-        self.assertEqual(body_lines[1].strip(),
-                         "CleanupRestoreShortcut = 0")
-        self.assertIn("CleanupRestoreShortcut = 1", body)
-        self.assertIn("CleanupRestoreShortcut = 2", body)
-        self.assertIn("CleanupRestoreShortcut = 3", body)
-        # the shortcut goes back by copying the byte for byte
-        # copy setup kept, under its original file name, and
-        # the restored file is verified by hash against the
-        # copy, not just by size
-        self.assertIn('"shortcut_copy"', body)
-        self.assertIn('"shortcut_original_file"', body)
-        self.assertIn("fso.CopyFile copyPath, target", body)
-        self.assertIn("CleanupHash(copyPath)", body)
-        self.assertIn("CleanupHash(target)", body)
-        self.assertNotIn("GetFile(target).Size", body)
-
-        def at(needle):
-            return next(i for i, line in enumerate(body_lines)
-                        if needle in line)
-
-        # the file at the recorded place is only replaced
-        # after it has been shown to be the wired shortcut:
-        # the wired check runs before the copy is validated
-        # and before anything is copied or deleted, and a
-        # file that is not the wired shortcut ends the
-        # function with the left alone code
-        self.assertLess(at("CleanupIsWiredShortcut(target)"),
-                        at("If Len(copyPath) = 0"))
-        self.assertLess(at("CleanupIsWiredShortcut(target)"),
-                        at("fso.CopyFile copyPath, target"))
-        self.assertIn("If Not fso.FileExists(copyPath) "
-                      "Then Exit Function", body)
-        # a missing recorded shortcut sends the search over
-        # the desktop for a wired shortcut under another
-        # name, so a renamed one is not left behind dead
-        self.assertIn("CleanupFindWiredShortcut(desktop)", body)
-        wired = "\n".join(self.function_body(
-            script, "Function CleanupIsWiredShortcut"))
-        # wired means: a .lnk whose target is wscript.exe
-        # and whose arguments name this launcher
-        self.assertIn("CreateShortcut", wired)
-        self.assertIn('"wscript.exe"', wired)
-        self.assertIn("link.Arguments", wired)
-        self.assertIn("WScript.ScriptFullName", wired)
-
-    def test_cleanup_keeps_the_users_mod_payloads(self):
-        script = self.build_script()
-        body = "\n".join(self.function_body(
-            script, "Function CleanupDeleteState"))
-        # ForgeHand's own state is deleted, but the Mods
-        # folder, which holds the user's downloaded payload
-        # files, is explicitly left out of the sweep
-        self.assertIn('"Mods"', body)
-        self.assertIn("vbTextCompare", body)
-        run = self.function_body(script, "Sub CleanupRun")
-        text = "\n".join(run)
-
-        def at(needle):
-            return next(i for i, line in enumerate(run)
-                        if needle in line)
-
-        # and the script only deletes itself after the state
-        # deletion has reported success
-        self.assertLess(at("If Not CleanupDeleteState(dataDir, "
-                           "skippedBackups)"),
-                        at("DeleteFile WScript.ScriptFullName"))
-
-    def test_cleanup_missing_game_file_is_restored_from_the_backup(self):
-        """A game file that is missing altogether at removal
-        time: the restore may only report success once the
-        file is back. A leftover temp holding the right hash
-        is moved in; anything else (no temp, or a temp with
-        the wrong hash) falls through to copying the hash
-        verified backup through the same temp, verify, move
-        sequence as a present file, and a failed copy reports
-        failure. The earlier shape of this branch reported
-        success with nothing restored whenever the temp was
-        missing or wrong, and the removal then went on to
-        delete the backup: the game was left with no forge
-        file and no way back."""
-        script = self.build_script()
-        body = self.function_body(
-            script, "Function CleanupRestoreForge")
-        start = next(i for i, line in enumerate(body)
-                     if "If Not fso.FileExists(gameFile) Then"
-                     in line)
-        # the branch ends at its own Exit Function, the one
-        # at the function's indent level just before the
-        # closing End If (the branch has earlier exits of its
-        # own, deeper in)
-        end = next(i for i, line in enumerate(body)
-                   if i > start
-                   and line == "        Exit Function")
-        block = body[start:end + 1]
-        self.assertEqual(body[end + 1].strip(), "End If")
-        text = "\n".join(block)
-
-        def at(needle):
-            return next(i for i, line in enumerate(block)
-                        if needle in line)
-
-        # the verified leftover temp is still used first
-        self.assertLess(at("If fso.FileExists(tmp)"),
-                        at("fso.CopyFile backup, tmp"))
-        # then the backup is copied to the temp, the temp is
-        # hashed, and only a verified copy is moved in and
-        # hashed again in its place
-        copy_at = at("fso.CopyFile backup, tmp")
-        self.assertLess(
-            copy_at,
-            at("If CleanupHash(tmp) <> LCase(expected)"))
-        move = next(i for i, line in enumerate(block)
-                    if i > copy_at
-                    and "fso.MoveFile tmp, gameFile" in line)
-        self.assertTrue(any("CleanupHash(gameFile)" in line
-                            for line in block[move:]))
-        # success is reported exactly twice in the branch:
-        # once for the verified leftover temp, once for the
-        # verified backup copy. The old branch also reported
-        # it for a wrong temp and for no temp at all.
-        self.assertEqual(text.count("CleanupRestoreForge = 1"),
-                         2)
-
-    def test_cleanup_keeps_the_backup_of_a_skipped_forge(self):
-        """Stage two deletes ForgeHand's own files, but the
-        vanilla backup of a forge it skipped (the game file
-        matched neither recorded hash) is the only recorded
-        copy of the original: deleting it would strand the
-        skipped file with no way back. CleanupRun therefore
-        collects the backup path of every skipped forge and
-        hands the list to the state deletion, which leaves
-        those files, and the folder holding them, in place;
-        the removal note says the backup was kept and why."""
-        script = self.build_script()
-        run = "\n".join(self.function_body(
-            script, "Sub CleanupRun"))
-        self.assertIn("skippedBackups = skippedBackups & "
-                      "backup & vbLf", run)
-        self.assertIn("CleanupDeleteState(dataDir, "
-                      "skippedBackups)", run)
-        self.assertIn("the recorded vanilla backup of each "
-                      "was kept in the ForgeHandData folder",
-                      run)
-        self.assertIn("because it is the only recorded copy "
-                      "of the original file", run)
-        self.assertIn("& stateNote &", run)
-        self.assertIn("apart from the backups that were kept",
-                      run)
-        body = "\n".join(self.function_body(
-            script, "Function CleanupDeleteState"))
-        self.assertIn("Function CleanupDeleteState(dataDir, "
-                      "keepPaths)", body)
-        # kept files are left out of the sweeps, and a folder
-        # holding one loses only its other files
-        self.assertIn("If Not CleanupPathIsKept(file.Path, "
-                      "keepPaths) Then", body)
-        self.assertIn("CleanupHasKeptFile(subFolder.Path, "
-                      "keepPaths)", body)
-        kept = "\n".join(self.function_body(
-            script, "Function CleanupPathIsKept"))
-        self.assertIn("vbLf & path & vbLf", kept)
-
-    def test_cleanup_uses_the_current_desktop(self):
-        """The cleanup record freezes the desktop folder as
-        it was at setup. If the desktop moves afterwards
-        (OneDrive folder backup toggled, a profile change),
-        the recorded folder is wrong and the shortcut restore
-        would look where the shortcut is not, leaving a dead
-        wired shortcut behind. The generated script asks the
-        shell for the desktop as it is at removal time and
-        uses that for the restore and for the hunt for a
-        renamed wired shortcut; the recorded folder is only
-        the fallback when the shell cannot answer."""
-        script = self.build_script()
-        body = "\n".join(self.function_body(
-            script, "Function CleanupCurrentDesktop"))
-        self.assertIn('CreateObject("Shell.Application")',
-                      body)
-        self.assertIn('NameSpace("shell:Desktop")', body)
-        self.assertIn("folder.Self.Path", body)
-        restore = self.function_body(
-            script, "Function CleanupRestoreShortcut")
-
-        def at(needle):
-            return next(i for i, line in enumerate(restore)
-                        if needle in line)
-
-        self.assertLess(at("CleanupCurrentDesktop()"),
-                        at('CleanupValue(text, "desktop"'))
-        self.assertIn("CleanupFindWiredShortcut(desktop)",
-                      "\n".join(restore))
-
-    def test_cleanup_hash_follows_the_pinned_parsing_rule(self):
-        """The certutil parsing rule is pinned twice: against
-        the Python port (CertutilOutputTests) and here,
-        against the CleanupHash body in the generated script
-        itself, so a change to the script's rule fails even
-        if the port is left alone. The rule: carriage returns
-        removed, the output split into lines, spaces stripped
-        from each line, the first line that is exactly 64 hex
-        characters wins, lowercased, and the search stops
-        there."""
-        body = self.function_body(
-            self.build_script(), "Function CleanupHash")
-        lines = [line.strip() for line in body]
-        self.assertEqual(lines[1], 'CleanupHash = ""')
-        text = "\n".join(body)
-        self.assertIn('Replace(out, vbCr, "")', text)
-        self.assertIn("Split(out, vbLf)", text)
-
-        def at(needle):
-            return next(i for i, line in enumerate(lines)
-                        if needle in line)
-
-        self.assertLess(at('line = Replace(lines(i), " ", "")'),
-                        at("If Len(line) = 64 Then"))
-        self.assertLess(at("If Len(line) = 64 Then"),
-                        at("If CleanupIsHex(line) Then"))
-        self.assertLess(at("If CleanupIsHex(line) Then"),
-                        at("CleanupHash = LCase(line)"))
-        # the first matching line wins: the assignment is
-        # followed at once by the exit
-        assign = at("CleanupHash = LCase(line)")
-        self.assertEqual(lines[assign + 1], "Exit Function")
-
-    def test_launcher_write_goes_through_a_temp_file(self):
-        # The launcher is written through a temp file in the
-        # game folder and a replace, like the config and the
-        # cleanup record: a setup stopped halfway leaves the
-        # old launcher or the whole new one, never a half
-        # written script a launch could trip over.
-        game = self.tmp / "atomic-game"
-        game.mkdir()
-        seen = {}
-        real_replace = os.replace
-
-        def spy(src, dst):
-            seen["src"] = Path(src)
-            seen["dst"] = Path(dst)
-            return real_replace(src, dst)
-
-        with mock.patch.object(os, "replace", spy):
-            path = firstrun._write_launcher(
-                game, self.tmp / "program")
-        self.assertEqual(seen["dst"], path)
-        self.assertEqual(seen["src"].parent, game)
-        self.assertNotEqual(seen["src"], path)
-        self.assertFalse(seen["src"].exists())
-        self.assertTrue(path.exists())
-
-    def test_launcher_write_replaces_a_readonly_launcher(self):
-        # Replacing a read-only file fails on Windows until
-        # the flag is cleared, so the write clears it on the
-        # old launcher first; played here with Windows
-        # replace semantics.
-        game = self.tmp / "readonly-game"
-        game.mkdir()
-        path = firstrun._write_launcher(game, self.tmp / "program")
-        path.chmod(stat.S_IREAD)
-        try:
-            with mock.patch.object(os, "replace",
-                                   _windows_replace):
-                again = firstrun._write_launcher(
-                    game, self.tmp / "program")
-        finally:
-            path.chmod(stat.S_IREAD | stat.S_IWRITE)
-        self.assertEqual(again, path)
-        expected = firstrun.build_launcher_script(
-            game, self.tmp / "program").encode("utf-16")
-        self.assertEqual(path.read_bytes(), expected)
-
-    def test_launcher_file_is_utf16_with_a_bom(self):
-        # a game folder name with characters outside the
-        # system code page: the script host only reads them
-        # correctly from a UTF-16 file with a byte order mark
-        game = self.tmp / "παιχνίδι syndicate"
-        game.mkdir()
-        path = firstrun._write_launcher(game, self.tmp / "program")
-        raw = path.read_bytes()
-        self.assertTrue(raw.startswith(b"\xff\xfe"))
-        text = raw.decode("utf-16")
-        self.assertIn(firstrun.LAUNCHER_MARKER, text)
-        self.assertIn(str(game), text)
-        self.assertTrue(firstrun._has_launcher_marker(path))
-        # The whole file, byte for byte: the script text
-        # carries \r\n endings, and a text mode write on
-        # Windows would double each carriage return.
-        expected = firstrun.build_launcher_script(
-            game, self.tmp / "program").encode("utf-16")
-        self.assertEqual(raw, expected)
-        self.assertNotIn("\r\r", text)
-
-
 class SetupCase(unittest.TestCase):
+    # The bytes of the byte for byte copy of an internet
+    # shortcut a 1.x setup kept, in the system ANSI code page:
+    # the accented letter in the icon path is the single byte
+    # 0xE9, which is not valid UTF-8, so a restore rebuilt
+    # from decoded text would put back a damaged file and
+    # only the kept copy can prove the restore byte exact.
+    LEGACY_URL_BYTES = (
+        b"[InternetShortcut]\r\n"
+        b"URL=uplay://launch/1875/0\r\n"
+        b"IconFile=C:\\Icons\\caf\xe9.ico\r\n"
+        b"IconIndex=0\r\n")
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="forgehand-setup-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -1243,6 +460,13 @@ class SetupCase(unittest.TestCase):
             firstrun, "_program_in_temp_folder", return_value=False)
         self._temp_guard.start()
         self.addCleanup(self._stop_temp_guard)
+        # The package setup installs: a stand-in dxgi.dll
+        # sitting next to the program folder, as it sits in
+        # the release zip. SetupCase bases live in
+        # <tmp>/program, so the package DLL is <tmp>/dxgi.dll.
+        self.dll_bytes = (b"stand-in dxgi dll bytes "
+                          b"ForgeHand/dxgi-proxy")
+        (self.tmp / "dxgi.dll").write_bytes(self.dll_bytes)
 
     def _stop_temp_guard(self):
         if self._temp_guard is not None:
@@ -1267,6 +491,86 @@ class SetupCase(unittest.TestCase):
         return firstrun.setup_first_run(
             game, FORGE_REL, base_dir=self.base,
             desktop=self.desktop, **kw)
+
+    def plant_legacy_install(self, game, kind="lnk"):
+        """Plant the state a 1.x install leaves behind: a
+        version 2 config next to the program, the launcher
+        file in the game folder, the game's shortcut on the
+        desktop wired at the launcher, and the byte for byte
+        copy of the original shortcut plus a cleanup record
+        carrying the shortcut fields in the data folder.
+        Returns (link, copy_path, data)."""
+        from forgehand.handler import write_cleanup_record
+        data = Path(game) / "ForgeHandData"
+        data.mkdir(parents=True, exist_ok=True)
+        launcher = Path(game) / firstrun.LAUNCHER_NAME
+        launcher.write_bytes(
+            ("' " + firstrun.LAUNCHER_MARKER + "\r\n")
+            .encode("utf-16"))
+        link = self.desktop / GAME_LINK_NAME
+        self.fake.plant(
+            link,
+            target=r"C:\Windows\System32\wscript.exe",
+            arguments=f'"{launcher}"',
+            working_dir=str(game),
+            icon_location=ORIGINAL_PROPS["icon_location"],
+            description=ORIGINAL_PROPS["description"])
+        if kind == "url":
+            copy_path = data / "shortcut-original.url"
+            copy_path.write_bytes(self.LEGACY_URL_BYTES)
+            record = {"file": GAME_LINK_NAME, "kind": "url",
+                      "original_file": GAME_URL_NAME,
+                      "original_text":
+                          self.LEGACY_URL_BYTES.decode(
+                              "utf-8", errors="replace"),
+                      "original_url": "uplay://launch/1875/0"}
+            cleanup = {
+                "version": 1, "game_dir": str(game),
+                "data_dir": str(data),
+                "launcher": str(launcher),
+                "desktop": str(self.desktop),
+                "shortcut_kind": "url",
+                "shortcut_file": GAME_LINK_NAME,
+                "shortcut_original_file": GAME_URL_NAME,
+                "shortcut_copy": str(copy_path),
+                "shortcut_sha256": hashlib.sha256(
+                    self.LEGACY_URL_BYTES).hexdigest(),
+                "launch_url": "uplay://launch/1875/0",
+                "forges": []}
+        else:
+            copy_path = data / "shortcut-original.lnk"
+            copy_path.write_bytes(b"original shortcut bytes")
+            record = {"file": GAME_LINK_NAME, "kind": "lnk",
+                      "original": dict(ORIGINAL_PROPS)}
+            cleanup = {
+                "version": 1, "game_dir": str(game),
+                "data_dir": str(data),
+                "launcher": str(launcher),
+                "desktop": str(self.desktop),
+                "shortcut_kind": "lnk",
+                "shortcut_file": GAME_LINK_NAME,
+                "shortcut_original_file": GAME_LINK_NAME,
+                "shortcut_copy": str(copy_path),
+                "shortcut_target": ORIGINAL_PROPS["target"],
+                "shortcut_arguments":
+                    ORIGINAL_PROPS["arguments"],
+                "shortcut_working_dir":
+                    ORIGINAL_PROPS["working_dir"],
+                "shortcut_icon":
+                    ORIGINAL_PROPS["icon_location"],
+                "shortcut_description":
+                    ORIGINAL_PROPS["description"],
+                "shortcut_sha256": hashlib.sha256(
+                    b"original shortcut bytes").hexdigest(),
+                "launch_url": firstrun.GAME_LAUNCH_URL,
+                "forges": []}
+        firstrun.write_config(self.base, {
+            "version": 2, "game_dir": str(game),
+            "forge": FORGE_REL, "data_dir": None,
+            "launcher": str(launcher), "shortcut": record,
+            "shortcut_copy": str(copy_path)})
+        write_cleanup_record(data, cleanup)
+        return link, copy_path, data
 
     @property
     def game_link(self):
@@ -1314,184 +618,86 @@ class PublicDesktopTests(SetupCase):
         self.assertEqual(
             firstrun._find_game_shortcut(self.desktop), own)
 
-    def test_setup_and_unsetup_on_a_public_shortcut(self):
+    def test_migration_restores_a_public_shortcut(self):
+        # The wired shortcut sits on the Public desktop: the
+        # migration restore has to find it there and put the
+        # original back there, not on the user's own desktop.
         game = self.make_game()
-        link = self.plant_public_link()
+        _link, copy_path, _data = self.plant_legacy_install(game)
+        public_link = self.public / GAME_LINK_NAME
+        # move the planted wired shortcut to the Public
+        # desktop, as an all-users installer would have left it
+        self.game_link.unlink()
+        self.fake.plant(
+            public_link,
+            target=r"C:\Windows\System32\wscript.exe",
+            arguments=f'"{self.launcher_for(game)}"',
+            working_dir=str(game),
+            icon_location=ORIGINAL_PROPS["icon_location"],
+            description=ORIGINAL_PROPS["description"])
         result = self.setup(game)
         self.assertTrue(result.ok, result.message)
-        self.assertEqual(result.shortcut_path, link)
-        props = self.fake.props[str(link)]
-        self.assertTrue(props["target"].endswith("wscript.exe"))
-        # the cleanup record names the folder the shortcut
-        # actually sits in, so the removal looks there
-        from forgehand.handler import read_cleanup_record
-        cleanup = read_cleanup_record(game / "ForgeHandData")
-        self.assertEqual(cleanup["desktop"], str(self.public))
-        result = firstrun.remove_setup(base_dir=self.base,
-                                       desktop=self.desktop)
-        self.assertTrue(result.ok, result.message)
-        self.assertEqual(self.fake.props[str(link)],
-                         ORIGINAL_PROPS)
-
+        self.assertEqual(public_link.read_bytes(),
+                         copy_path.read_bytes())
+        self.assertFalse(self.launcher_for(game).exists())
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         self.dll_bytes)
 
 class SetupTests(SetupCase):
-    def test_setup_records_config_and_repoints_the_game_shortcut(self):
+    def test_setup_installs_the_program_and_the_dll(self):
         game = self.make_game()
         link = self.plant_game_link()
         before = sorted(p.name for p in self.desktop.iterdir())
         result = self.setup(game)
         self.assertTrue(result.ok, result.message)
-        self.assertEqual(result.shortcut_path, link)
+        self.assertIsNone(result.shortcut_path)
+        self.assertIn("dxgi.dll", result.message)
         config = firstrun.read_config(self.base)
-        self.assertEqual(config["version"], 2)
+        self.assertEqual(config["version"], 3)
         self.assertEqual(config["game_dir"], str(game))
         self.assertEqual(config["forge"], FORGE_REL)
         self.assertIsNone(config["data_dir"])
-        self.assertEqual(config["launcher"],
-                         str(self.launcher_for(game)))
-        record = config["shortcut"]
-        self.assertEqual(record["kind"], "lnk")
-        self.assertEqual(record["file"], GAME_LINK_NAME)
-        self.assertEqual(record["original"]["target"],
-                         ORIGINAL_PROPS["target"])
-        # the cleanup record sits in the data folder inside
-        # the game folder, not next to the program, and the
-        # byte for byte copy of the game's shortcut is kept
-        # with it for the launcher's removal path
+        self.assertEqual(config["program_dir"],
+                         str(game / "forgehand"))
+        self.assertEqual(config["dll"], str(game / "dxgi.dll"))
+        self.assertEqual(
+            config["dll_sha256"],
+            hashlib.sha256(self.dll_bytes).hexdigest())
+        self.assertEqual(config["sync_contract"], 2)
+        self.assertNotIn("shortcut", config)
+        self.assertNotIn("launcher", config)
+        # the program folder was copied into the game folder,
+        # with its own copy of the setup record next to the
+        # program there
+        self.assertTrue((game / "forgehand").is_dir())
+        installed = firstrun.read_config(game / "forgehand")
+        self.assertEqual(installed["game_dir"], str(game))
+        # the DLL landed in the game folder, byte for byte
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         self.dll_bytes)
+        # no launcher file, and the desktop is untouched: the
+        # game's shortcut keeps its original properties and
+        # nothing was added or changed
+        self.assertFalse(self.launcher_for(game).exists())
+        self.assertEqual(self.fake.updates, [])
+        self.assertEqual(self.fake.props[str(link)],
+                         ORIGINAL_PROPS)
+        after = sorted(p.name for p in self.desktop.iterdir())
+        self.assertEqual(before, after)
+        # the cleanup record names the install for the DLL's
+        # absence path, and carries no shortcut fields
         from forgehand.handler import read_cleanup_record
         data = game / "ForgeHandData"
         cleanup = read_cleanup_record(data)
         self.assertIsNotNone(cleanup)
         self.assertEqual(cleanup["game_dir"], str(game))
         self.assertEqual(cleanup["data_dir"], str(data))
-        self.assertEqual(cleanup["desktop"], str(self.desktop))
-        self.assertEqual(cleanup["shortcut_kind"], "lnk")
-        self.assertEqual(cleanup["shortcut_file"], GAME_LINK_NAME)
-        self.assertEqual(cleanup["shortcut_original_file"],
-                         GAME_LINK_NAME)
-        self.assertEqual(cleanup["launch_url"],
-                         firstrun.GAME_LAUNCH_URL)
+        self.assertEqual(cleanup["dll"], str(game / "dxgi.dll"))
+        self.assertEqual(cleanup["dll_sha256"],
+                         config["dll_sha256"])
         self.assertEqual(cleanup["forges"], [])
-        copy_path = Path(cleanup["shortcut_copy"])
-        self.assertEqual(copy_path.parent, data)
-        self.assertEqual(copy_path.read_bytes(),
-                         link.read_bytes())
-        self.assertEqual(config["shortcut_copy"],
-                         str(copy_path))
-        # the launcher is in the game folder and carries the
-        # fallback, so deleting the program cannot dead-end it
-        launcher = self.launcher_for(game)
-        self.assertTrue(launcher.exists())
-        # read as bytes and decode: a text mode read would
-        # translate the file's \r\n endings and could mask
-        # doubled carriage returns in what setup wrote
-        text = launcher.read_bytes().decode("utf-16")
-        self.assertIn(firstrun.LAUNCHER_MARKER, text)
-        self.assertIn(firstrun.GAME_LAUNCH_URL, text)
-        # the game shortcut now runs the launcher through
-        # wscript, with its own icon and description untouched
-        props = self.fake.props[str(link)]
-        self.assertTrue(props["target"].endswith("wscript.exe"))
-        self.assertIn(str(launcher), props["arguments"])
-        self.assertEqual(props["working_dir"], str(game))
-        self.assertEqual(props["icon_location"],
-                         ORIGINAL_PROPS["icon_location"])
-        self.assertEqual(props["description"],
-                         ORIGINAL_PROPS["description"])
-        # nothing was added to the desktop
-        after = sorted(p.name for p in self.desktop.iterdir())
-        self.assertEqual(before, after)
-
-    def test_setup_replaces_an_internet_shortcut(self):
-        game = self.make_game()
-        url_text = ("[InternetShortcut]\r\n"
-                    "URL=uplay://launch/1875/0\r\n"
-                    "IconFile=C:\\Icons\\acs.ico\r\n"
-                    "IconIndex=0\r\n")
-        url_path = self.desktop / GAME_URL_NAME
-        # The fixture goes on disk as bytes, never through
-        # write_text: text mode on Windows translates each
-        # \n to \r\n on write, which would put \r\r\n in
-        # the file before ForgeHand ever reads it. A real
-        # internet shortcut on a user's desktop is a file
-        # with \r\n endings, and that is what this fixture
-        # must be.
-        url_path.write_bytes(url_text.encode("utf-8"))
-        self.assertEqual(url_path.read_bytes(),
-                         url_text.encode("utf-8"))
-        result = self.setup(game)
-        self.assertTrue(result.ok, result.message)
-        self.assertFalse(url_path.exists())
-        self.assertTrue(self.game_link.exists())
-        props = self.fake.props[str(self.game_link)]
-        self.assertTrue(props["target"].endswith("wscript.exe"))
-        self.assertEqual(props["icon_location"],
-                         r"C:\Icons\acs.ico,0")
-        config = firstrun.read_config(self.base)
-        record = config["shortcut"]
-        self.assertEqual(record["kind"], "url")
-        self.assertEqual(record["original_file"], GAME_URL_NAME)
-        self.assertEqual(record["original_text"], url_text)
-        self.assertNotIn("\r\r", record["original_text"])
-        # the cleanup record names the internet shortcut as
-        # the file to put back, keeps a byte for byte copy of
-        # it, and records its address as the launch route
-        from forgehand.handler import read_cleanup_record
-        cleanup = read_cleanup_record(game / "ForgeHandData")
-        self.assertEqual(cleanup["shortcut_kind"], "url")
-        self.assertEqual(cleanup["shortcut_file"], GAME_LINK_NAME)
-        self.assertEqual(cleanup["shortcut_original_file"],
-                         GAME_URL_NAME)
-        self.assertEqual(cleanup["launch_url"],
-                         "uplay://launch/1875/0")
-        self.assertEqual(
-            Path(cleanup["shortcut_copy"]).read_bytes(),
-            url_text.encode("utf-8"))
-        # unsetup puts the internet shortcut back byte for byte
-        result = firstrun.remove_setup(base_dir=self.base,
-                                       desktop=self.desktop)
-        self.assertTrue(result.ok, result.message)
-        self.assertFalse(self.game_link.exists())
-        self.assertTrue(url_path.exists())
-        self.assertEqual(url_path.read_bytes(),
-                         url_text.encode("utf-8"))
-
-    def test_shell_notify_names_the_swapped_shortcut_files(self):
-        # Wiring an internet shortcut swaps the desktop file
-        # (the .url goes away, a .lnk takes its place), and
-        # the restore swaps them back. Both swaps name the two
-        # files to the shell, so Explorer drops the removed
-        # file's icon instead of drawing it next to the new
-        # one and showing two icons for the game.
-        game = self.make_game()
-        url_path = self.desktop / GAME_URL_NAME
-        url_path.write_bytes(
-            b"[InternetShortcut]\r\n"
-            b"URL=uplay://launch/1875/0\r\n")
-        calls = []
-
-        def record(removed=None, added=None):
-            calls.append((removed, added))
-            return "sent"
-
-        with mock.patch.object(firstrun,
-                               "_notify_shell_of_change",
-                               record):
-            result = self.setup(game)
-            self.assertTrue(result.ok, result.message)
-            # the setup record keeps the notice's status, so
-            # a real run can be checked afterwards for whether
-            # the shell was really told about the swap
-            config = firstrun.read_config(self.base)
-            self.assertEqual(
-                config["shortcut"]["shell_notice"], "sent")
-            result = firstrun.remove_setup(
-                base_dir=self.base, desktop=self.desktop)
-            self.assertTrue(result.ok, result.message)
-        self.assertEqual(
-            calls,
-            [(url_path, self.game_link),
-             (self.game_link, url_path)])
+        self.assertNotIn("shortcut_file", cleanup)
+        self.assertNotIn("launcher", cleanup)
 
     def test_shell_notify_never_raises(self):
         # The notice is best effort: off Windows it reports
@@ -1538,74 +744,18 @@ class SetupTests(SetupCase):
         self.assertFalse(link.exists())
         self.assertEqual(url_path.read_bytes(), url_bytes)
 
-    def test_unsetup_restores_an_ansi_url_shortcut_byte_for_byte(self):
-        # An internet shortcut stored in the system ANSI code
-        # page: the accented letter in the icon path is the
-        # single byte 0xE9, which is not valid UTF-8. Reading
-        # the file replaces that byte in the recorded text,
-        # so a restore rebuilt from the text would put back a
-        # damaged file. The restore has to come from the byte
-        # for byte copy setup kept in the data folder, and the
-        # file must come back exactly as it was.
-        game = self.make_game()
-        url_bytes = (b"[InternetShortcut]\r\n"
-                     b"URL=uplay://launch/1875/0\r\n"
-                     b"IconFile=C:\\Icons\\caf\xe9.ico\r\n"
-                     b"IconIndex=0\r\n")
-        url_path = self.desktop / GAME_URL_NAME
-        url_path.write_bytes(url_bytes)
-        result = self.setup(game)
-        self.assertTrue(result.ok, result.message)
-        self.assertFalse(url_path.exists())
-        # the recorded text really is damaged by the decode,
-        # which is what makes this test prove the restore
-        # used the kept copy rather than the text
-        config = firstrun.read_config(self.base)
-        self.assertNotEqual(
-            config["shortcut"]["original_text"].encode("utf-8"),
-            url_bytes)
-        result = firstrun.remove_setup(base_dir=self.base,
-                                       desktop=self.desktop)
-        self.assertTrue(result.ok, result.message)
-        self.assertTrue(url_path.exists())
-        self.assertEqual(url_path.read_bytes(), url_bytes)
-
-    def test_setup_and_unsetup_with_a_readonly_url_shortcut(self):
-        # A read-only file cannot be unlinked or replaced on
-        # Windows until its read-only flag is cleared, so one
-        # read-only internet shortcut would abort setup (and
-        # unsetup) halfway through. Setup and unsetup clear
-        # the flag on the files they own first; the round
-        # trip below is the flow that must survive it.
-        import stat
-        game = self.make_game()
-        url_bytes = (b"[InternetShortcut]\r\n"
-                     b"URL=uplay://launch/1875/0\r\n")
-        url_path = self.desktop / GAME_URL_NAME
-        url_path.write_bytes(url_bytes)
-        url_path.chmod(stat.S_IREAD)
-        try:
-            result = self.setup(game)
-            self.assertTrue(result.ok, result.message)
-            self.assertFalse(url_path.exists())
-            result = firstrun.remove_setup(
-                base_dir=self.base, desktop=self.desktop)
-            self.assertTrue(result.ok, result.message)
-            self.assertEqual(url_path.read_bytes(), url_bytes)
-        finally:
-            if url_path.exists():
-                url_path.chmod(stat.S_IREAD | stat.S_IWRITE)
-
     def test_setup_without_a_game_shortcut(self):
+        # No desktop shortcut for the game anywhere: a 2.0
+        # setup does not need one. The DLL in the game folder
+        # is the trigger, so setup simply installs.
         game = self.make_game()
         result = self.setup(game)
         self.assertTrue(result.ok, result.message)
-        self.assertIn("no desktop shortcut", result.message)
         self.assertIsNone(result.shortcut_path)
-        config = firstrun.read_config(self.base)
-        self.assertIsNone(config["shortcut"])
-        self.assertTrue(self.launcher_for(game).exists())
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         self.dll_bytes)
         self.assertEqual(self.fake.updates, [])
+        self.assertEqual(self.fake.reads, [])
 
     def test_setup_twice_with_same_settings_is_fine(self):
         game = self.make_game()
@@ -1614,86 +764,22 @@ class SetupTests(SetupCase):
         again = self.setup(game)
         self.assertTrue(again.ok, again.message)
         self.assertIn("already set up", again.message)
-        self.assertNotIn("pointed at ForgeHand again",
-                         again.message)
-        # if the launcher goes missing, setup puts it back
-        self.launcher_for(game).unlink()
+        # if the DLL goes missing, setup puts it back
+        (game / "dxgi.dll").unlink()
         third = self.setup(game)
         self.assertTrue(third.ok, third.message)
-        self.assertIn("rewritten", third.message)
-        self.assertTrue(self.launcher_for(game).exists())
-
-    def test_setup_rewires_the_shortcut_after_a_completed_removal(self):
-        # The reinstall after only the program file was
-        # deleted and later put back: in between, the
-        # launcher's removal ran to completion, so the
-        # original shortcut is back on the desktop, the
-        # launcher file and the data folder state are gone,
-        # and only the config next to the program survived.
-        # Running setup again must notice the shortcut is no
-        # longer wired and point it at ForgeHand again;
-        # reporting "already set up" while nothing on the
-        # desktop runs the launcher would strand the install.
-        game = self.make_game()
-        link = self.plant_game_link()
-        self.assertTrue(self.setup(game).ok)
-        # the completed removal, as the launcher leaves
-        # things: original shortcut back, its own files gone
-        self.fake.plant(link, **ORIGINAL_PROPS)
-        self.launcher_for(game).unlink()
-        shutil.rmtree(game / "ForgeHandData")
-        result = self.setup(game)
-        self.assertTrue(result.ok, result.message)
-        self.assertIn("pointed at ForgeHand again",
-                      result.message)
-        props = self.fake.props[str(link)]
-        self.assertTrue(props["target"].endswith("wscript.exe"))
-        self.assertIn(str(self.launcher_for(game)),
-                      props["arguments"])
-        self.assertTrue(self.launcher_for(game).exists())
-        # the kept copy of the original is back in the data
-        # folder, and the record still names the true
-        # original, not ForgeHand's own wiring
-        from forgehand.handler import read_cleanup_record
-        cleanup = read_cleanup_record(game / "ForgeHandData")
-        self.assertEqual(
-            Path(cleanup["shortcut_copy"]).read_bytes(),
-            link.read_bytes())
-        config = firstrun.read_config(self.base)
-        self.assertEqual(
-            config["shortcut"]["original"]["target"],
-            ORIGINAL_PROPS["target"])
-
-    def test_setup_rewires_an_internet_shortcut_after_a_removal(self):
-        # The same reinstall, for a game whose shortcut was
-        # an internet shortcut: the removal put the .url back
-        # and took the wired .lnk away, so setup has to wire
-        # it up again from the .url, keeping its text as the
-        # recorded original.
-        game = self.make_game()
-        url_text = ("[InternetShortcut]\r\n"
-                    "URL=uplay://launch/1875/0\r\n"
-                    "IconFile=C:\\Icons\\acs.ico\r\n"
-                    "IconIndex=0\r\n")
-        url_path = self.desktop / GAME_URL_NAME
-        url_path.write_bytes(url_text.encode("utf-8"))
-        self.assertTrue(self.setup(game).ok)
-        self.game_link.unlink()
-        self.fake.props.pop(str(self.game_link), None)
-        url_path.write_bytes(url_text.encode("utf-8"))
-        self.launcher_for(game).unlink()
-        shutil.rmtree(game / "ForgeHandData")
-        result = self.setup(game)
-        self.assertTrue(result.ok, result.message)
-        self.assertIn("pointed at ForgeHand again",
-                      result.message)
-        self.assertFalse(url_path.exists())
-        self.assertTrue(self.game_link.exists())
-        props = self.fake.props[str(self.game_link)]
-        self.assertTrue(props["target"].endswith("wscript.exe"))
-        config = firstrun.read_config(self.base)
-        self.assertEqual(config["shortcut"]["original_text"],
-                         url_text)
+        self.assertIn("already set up", third.message)
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         self.dll_bytes)
+        # a refreshed package DLL replaces ForgeHand's own
+        # installed one (the recorded hash is what proves the
+        # file in the game folder is ForgeHand's to replace)
+        (self.tmp / "dxgi.dll").write_bytes(
+            b"newer dll bytes ForgeHand/dxgi-proxy")
+        fourth = self.setup(game)
+        self.assertTrue(fourth.ok, fourth.message)
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         b"newer dll bytes ForgeHand/dxgi-proxy")
 
     def test_setup_explains_a_permission_failure(self):
         # A write Windows refuses (the program put in a
@@ -1703,7 +789,7 @@ class SetupTests(SetupCase):
         game = self.make_game()
         self.plant_game_link()
         with mock.patch.object(
-                firstrun, "_write_launcher",
+                firstrun, "_install_dll",
                 side_effect=PermissionError(
                     13, "Permission denied")):
             result = self.setup(game)
@@ -1715,36 +801,92 @@ class SetupTests(SetupCase):
     def test_setup_for_a_different_game_is_refused(self):
         game_a = self.make_game("game-a")
         game_b = self.make_game("game-b")
-        link = self.plant_game_link()
+        self.plant_game_link()
         self.assertTrue(self.setup(game_a).ok)
-        updates_before = len(self.fake.updates)
         result = self.setup(game_b)
         self.assertFalse(result.ok)
         self.assertIn("already set up for a different game folder",
                       result.message)
-        self.assertIn("unsetup", result.message)
+        self.assertIn("uninstall", result.message)
         config = firstrun.read_config(self.base)
         self.assertEqual(config["game_dir"], str(game_a))
-        self.assertEqual(len(self.fake.updates), updates_before)
-        self.assertFalse(self.launcher_for(game_b).exists())
-        self.assertEqual(self.fake.props[str(link)]["working_dir"],
-                         str(game_a))
+        self.assertFalse((game_b / "dxgi.dll").exists())
+        self.assertFalse((game_b / "forgehand").exists())
 
-    def test_setup_refuses_a_foreign_launcher_file(self):
+    def test_setup_refuses_a_foreign_dll(self):
+        # A dxgi.dll already in the game folder that is not
+        # ForgeHand's (another mod's or tool's file) stops
+        # setup cold: it is never overwritten, and nothing
+        # else is installed either.
         game = self.make_game()
-        foreign = self.launcher_for(game)
-        foreign.write_bytes(
-            "someone else's script".encode("utf-8"))
-        link = self.plant_game_link()
+        foreign = game / "dxgi.dll"
+        foreign.write_bytes(b"someone else's dxgi dll")
+        self.plant_game_link()
         result = self.setup(game)
         self.assertFalse(result.ok)
-        self.assertIn("did not write it", result.message)
+        self.assertIn("another dxgi.dll", result.message)
+        self.assertIn("will not replace it", result.message)
         self.assertEqual(foreign.read_bytes(),
-                         "someone else's script".encode("utf-8"))
+                         b"someone else's dxgi dll")
         self.assertIsNone(firstrun.read_config(self.base))
+        self.assertFalse((game / "forgehand").exists())
         self.assertEqual(self.fake.updates, [])
-        self.assertEqual(self.fake.props[str(link)],
-                         ORIGINAL_PROPS)
+
+    def test_setup_in_place_verifies_instead_of_copying(self):
+        # The Vortex deploy case: the program folder already
+        # sits inside the game folder and the package DLL is
+        # the game folder's dxgi.dll itself. Setup verifies
+        # in place, copies nothing, and records the DLL that
+        # is there.
+        game = self.make_game()
+        base = game / "forgehand"
+        base.mkdir()
+        (base / "forgehand.exe").write_bytes(b"stand-in exe")
+        deployed = b"deployed dll bytes ForgeHand/dxgi-proxy"
+        (game / "dxgi.dll").write_bytes(deployed)
+        result = firstrun.setup_first_run(
+            game, FORGE_REL, base_dir=base, desktop=self.desktop)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         deployed)
+        config = firstrun.read_config(base)
+        self.assertEqual(config["program_dir"], str(base))
+        self.assertEqual(
+            config["dll_sha256"],
+            hashlib.sha256(deployed).hexdigest())
+
+    def test_setup_in_place_refuses_a_foreign_dll(self):
+        # The in-place route does not run on presence: a
+        # game folder dxgi.dll without ForgeHand's marker
+        # (ReShade's, say) is foreign there too, and setup
+        # refuses it instead of recording it as ForgeHand's
+        # and deleting it at a later unsetup.
+        game = self.make_game()
+        base = game / "forgehand"
+        base.mkdir()
+        (base / "forgehand.exe").write_bytes(b"stand-in exe")
+        (game / "dxgi.dll").write_bytes(b"someone else's dll")
+        result = firstrun.setup_first_run(
+            game, FORGE_REL, base_dir=base, desktop=self.desktop)
+        self.assertFalse(result.ok)
+        self.assertIn("another dxgi.dll", result.message)
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         b"someone else's dll")
+        self.assertIsNone(firstrun.read_config(base))
+
+    def test_setup_refuses_a_package_dll_without_the_marker(self):
+        # The DLL beside the program folder in the package
+        # is identified by its marker too: a package whose
+        # dxgi.dll is not ForgeHand's DLL is not installed
+        # from.
+        game = self.make_game()
+        (self.tmp / "dxgi.dll").write_bytes(b"not the dll")
+        result = self.setup(game)
+        self.assertFalse(result.ok)
+        self.assertIn("does not carry ForgeHand's marker",
+                      result.message)
+        self.assertFalse((game / "dxgi.dll").exists())
+        self.assertIsNone(firstrun.read_config(self.base))
 
     def test_setup_upgrades_a_version_1_record(self):
         game = self.make_game()
@@ -1759,44 +901,13 @@ class SetupTests(SetupCase):
         self.assertTrue(result.ok, result.message)
         self.assertFalse(old_link.exists())
         config = firstrun.read_config(self.base)
-        self.assertEqual(config["version"], 2)
-        self.assertEqual(config["shortcut"]["kind"], "lnk")
-        props = self.fake.props[str(link)]
-        self.assertTrue(props["target"].endswith("wscript.exe"))
-
-    def test_setup_reuses_the_recorded_original(self):
-        # A removal that stopped halfway leaves the config
-        # gone with the program folder, the desktop shortcut
-        # still pointing at the launcher, and the true
-        # original in the cleanup record. Reinstalling and
-        # running setup must recover that original, not
-        # record ForgeHand's own wiring as the original.
-        game = self.make_game()
-        link = self.plant_game_link()
-        self.assertTrue(self.setup(game).ok)
-        from forgehand.handler import read_cleanup_record
-        record = read_cleanup_record(game / "ForgeHandData")
-        copy_path = Path(record["shortcut_copy"])
-        copy_bytes = copy_path.read_bytes()
-        # the kept copy is a shortcut file in its own right:
-        # plant its properties so setup can read the
-        # original back from it, as it would on Windows
-        self.fake.plant(copy_path, **ORIGINAL_PROPS)
-        firstrun.config_path(self.base).unlink()
-        result = self.setup(game)
-        self.assertTrue(result.ok, result.message)
-        # the kept copy was not overwritten with the wired
-        # shortcut, and the new record names the true original
-        self.assertEqual(copy_path.read_bytes(), copy_bytes)
-        config = firstrun.read_config(self.base)
-        self.assertEqual(config["shortcut"]["kind"], "lnk")
-        self.assertEqual(config["shortcut"]["original"]["target"],
-                         ORIGINAL_PROPS["target"])
-        self.assertEqual(config["shortcut_copy"], str(copy_path))
-        # the shortcut itself is still wired, as it was
-        self.assertTrue(
-            self.fake.props[str(link)]["target"]
-            .endswith("wscript.exe"))
+        self.assertEqual(config["version"], 3)
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         self.dll_bytes)
+        # the game's own shortcut was never ForgeHand's to
+        # wire in 1.0, and 2.0 leaves it exactly as it was
+        self.assertEqual(self.fake.props[str(link)],
+                         ORIGINAL_PROPS)
 
     def test_setup_needs_the_forge_in_the_game_folder(self):
         bare = self.tmp / "not-a-game"
@@ -1822,6 +933,87 @@ class SetupTests(SetupCase):
                          r"C:\Games\other.exe")
         self.assertEqual(self.fake.props[str(other)]["arguments"],
                          "-x")
+
+
+class MigrationTests(SetupCase):
+    """Setup against a planted 1.x install: the shortcut
+    wiring comes undone completely (the original shortcut
+    back byte for byte from the kept copy, hash checked, and
+    the launcher file deleted) before the DLL install
+    proceeds, and a shortcut that cannot be put back stops
+    the migration with nothing half done."""
+
+    def test_migration_restores_a_lnk_shortcut_byte_for_byte(self):
+        game = self.make_game()
+        link, copy_path, _data = self.plant_legacy_install(game)
+        result = self.setup(game)
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("old shortcut wiring was removed",
+                      result.message)
+        self.assertEqual(link.read_bytes(),
+                         copy_path.read_bytes())
+        self.assertFalse(self.launcher_for(game).exists())
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         self.dll_bytes)
+        config = firstrun.read_config(self.base)
+        self.assertEqual(config["version"], 3)
+        self.assertNotIn("shortcut", config)
+        from forgehand.handler import read_cleanup_record
+        cleanup = read_cleanup_record(game / "ForgeHandData")
+        self.assertNotIn("shortcut_file", cleanup)
+        self.assertNotIn("launcher", cleanup)
+
+    def test_migration_restores_an_ansi_url_shortcut(self):
+        # The kept copy holds an internet shortcut stored in
+        # the system ANSI code page (see LEGACY_URL_BYTES):
+        # only a byte for byte restore from the copy puts it
+        # back undamaged.
+        game = self.make_game()
+        _link, _copy, _data = self.plant_legacy_install(
+            game, kind="url")
+        result = self.setup(game)
+        self.assertTrue(result.ok, result.message)
+        url_path = self.desktop / GAME_URL_NAME
+        self.assertFalse(self.game_link.exists())
+        self.assertTrue(url_path.exists())
+        self.assertEqual(url_path.read_bytes(),
+                         self.LEGACY_URL_BYTES)
+        self.assertFalse(self.launcher_for(game).exists())
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         self.dll_bytes)
+
+    def test_migration_from_the_cleanup_record_alone(self):
+        # The old program folder (and its config) is gone;
+        # the cleanup record and the kept copy in the data
+        # folder still name the true original, and the
+        # migration works from them.
+        game = self.make_game()
+        link, copy_path, _data = self.plant_legacy_install(game)
+        firstrun.config_path(self.base).unlink()
+        result = self.setup(game)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(link.read_bytes(),
+                         copy_path.read_bytes())
+        self.assertFalse(self.launcher_for(game).exists())
+        config = firstrun.read_config(self.base)
+        self.assertEqual(config["version"], 3)
+
+    def test_migration_stops_when_the_shortcut_cannot_be_put_back(self):
+        # The shortcut is still wired but the kept copy of
+        # the original is gone: setup stops, says why, and
+        # nothing is half migrated (the launcher stays, no
+        # DLL is installed, the old record stays).
+        game = self.make_game()
+        _link, copy_path, _data = self.plant_legacy_install(game)
+        copy_path.unlink()
+        result = self.setup(game)
+        self.assertFalse(result.ok)
+        self.assertIn("cannot be put back", result.message)
+        self.assertTrue(self.launcher_for(game).exists())
+        self.assertFalse((game / "dxgi.dll").exists())
+        self.assertFalse((game / "forgehand").exists())
+        config = firstrun.read_config(self.base)
+        self.assertEqual(config["version"], 2)
 
 
 class TempFolderGuardTests(SetupCase):
@@ -1853,6 +1045,11 @@ class TempFolderGuardTests(SetupCase):
         self.plant_game_link()
         temp_root = self.tmp / "Temp"
         base = temp_root / "forgehand"
+        # the package DLL for that base sits next to it, so
+        # the refusal below is the temp guard's, not the
+        # missing DLL check's
+        temp_root.mkdir(parents=True, exist_ok=True)
+        (temp_root / "dxgi.dll").write_bytes(b"stand-in dll")
         with mock.patch.object(sys, "platform", "win32"), \
                 mock.patch.object(
                     firstrun, "_temp_folder_roots",
@@ -1865,7 +1062,8 @@ class TempFolderGuardTests(SetupCase):
         self.assertIn("extract the zip", result.message)
         # nothing was written anywhere
         self.assertIsNone(firstrun.read_config(base))
-        self.assertFalse(self.launcher_for(game).exists())
+        self.assertFalse((game / "dxgi.dll").exists())
+        self.assertFalse((game / "forgehand").exists())
         self.assertEqual(self.fake.updates, [])
 
     def test_setup_refuses_a_temp_component_under_the_profile(self):
@@ -1902,12 +1100,10 @@ class UnsetupTests(SetupCase):
         return firstrun.remove_setup(base_dir=self.base,
                                      desktop=self.desktop)
 
-    def test_unsetup_restores_the_shortcut_and_removes_the_wiring(self):
+    def test_unsetup_removes_the_dll_and_the_record(self):
         game = self.make_game()
-        link = self.plant_game_link()
+        self.plant_game_link()
         self.assertTrue(self.setup(game).ok)
-        self.assertNotEqual(self.fake.props[str(link)],
-                            ORIGINAL_PROPS)
         strays = [self.desktop / "keep.txt",
                   self.base / "keep.txt",
                   game / "keep.txt"]
@@ -1915,13 +1111,76 @@ class UnsetupTests(SetupCase):
             stray.write_text("keep me", encoding="utf-8")
         result = self.unsetup()
         self.assertTrue(result.ok, result.message)
-        self.assertEqual(self.fake.props[str(link)],
-                         ORIGINAL_PROPS)
-        self.assertFalse(self.launcher_for(game).exists())
+        self.assertFalse((game / "dxgi.dll").exists())
         self.assertIsNone(firstrun.read_config(self.base))
+        # unsetup undoes the wiring only: the installed
+        # program folder and the data folder stay as they are
+        self.assertTrue((game / "forgehand").is_dir())
+        self.assertTrue(
+            (game / "ForgeHandData" / "cleanup.json").exists())
         for stray in strays:
             self.assertEqual(stray.read_text(encoding="utf-8"),
                              "keep me")
+
+    def test_unsetup_leaves_a_foreign_dll(self):
+        # The DLL in the game folder no longer matches the
+        # recorded hash: it may not be ForgeHand's anymore,
+        # so unsetup leaves it and says so. The record stays
+        # too: its DLL hash is the only proof a later removal
+        # could ever check that file against, so deleting
+        # the record would strand the DLL for good.
+        game = self.make_game()
+        self.plant_game_link()
+        self.assertTrue(self.setup(game).ok)
+        (game / "dxgi.dll").write_bytes(b"a changed dll")
+        result = self.unsetup()
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("left in place", result.message)
+        self.assertIn("setup record was kept", result.message)
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         b"a changed dll")
+        self.assertIsNotNone(firstrun.read_config(self.base))
+        # and the kept record is what lets a later unsetup
+        # finish once the file is dealt with
+        (game / "dxgi.dll").unlink()
+        result = self.unsetup()
+        self.assertTrue(result.ok, result.message)
+        self.assertIsNone(firstrun.read_config(self.base))
+
+    def test_unsetup_leaves_a_disabled_dll_without_the_marker(self):
+        # A dxgi.dll.forgehand-disabled file that does not
+        # carry ForgeHand's marker is not identified as
+        # ForgeHand's by any route, so unsetup leaves it in
+        # place and says so, where a marker carrying one is
+        # removed as ForgeHand's own leftover.
+        game = self.make_game()
+        self.plant_game_link()
+        self.assertTrue(self.setup(game).ok)
+        disabled = game / firstrun.DISABLED_DLL_NAME
+        disabled.write_bytes(b"some other tool's file")
+        result = self.unsetup()
+        self.assertTrue(result.ok, result.message)
+        self.assertTrue(disabled.exists())
+        self.assertEqual(disabled.read_bytes(),
+                         b"some other tool's file")
+        self.assertIn("left in place", result.message)
+        # ForgeHand's own disabled DLL (it carries the
+        # marker) is removed by the same path
+        self.assertTrue(self.setup(game).ok)
+        disabled.write_bytes(self.dll_bytes)
+        result = self.unsetup()
+        self.assertTrue(result.ok, result.message)
+        self.assertFalse(disabled.exists())
+
+    def test_unsetup_undoes_1x_wiring(self):
+        game = self.make_game()
+        link, copy_path, _data = self.plant_legacy_install(game)
+        result = self.unsetup()
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(link.read_bytes(),
+                         copy_path.read_bytes())
+        self.assertFalse(self.launcher_for(game).exists())
+        self.assertIsNone(firstrun.read_config(self.base))
 
     def test_unsetup_when_not_set_up(self):
         result = self.unsetup()
@@ -1930,16 +1189,13 @@ class UnsetupTests(SetupCase):
 
     def test_unsetup_with_damaged_config_removes_nothing(self):
         game = self.make_game()
-        link = self.plant_game_link()
+        self.plant_game_link()
         self.assertTrue(self.setup(game).ok)
         firstrun.config_path(self.base).write_bytes(b"damaged")
         result = self.unsetup()
         self.assertFalse(result.ok)
         self.assertTrue(firstrun.config_path(self.base).exists())
-        self.assertTrue(self.launcher_for(game).exists())
-        self.assertTrue(
-            self.fake.props[str(link)]["target"]
-            .endswith("wscript.exe"))
+        self.assertTrue((game / "dxgi.dll").exists())
 
     def test_unsetup_removes_a_version_1_shortcut(self):
         game = self.make_game()
@@ -1955,12 +1211,19 @@ class UnsetupTests(SetupCase):
         self.assertIsNone(firstrun.read_config(self.base))
 
     def test_unsetup_leaves_a_launcher_the_user_replaced(self):
+        # A 1.x record whose launcher file was replaced by
+        # something of the user's own: the file is not
+        # ForgeHand's (no marker), so the undo leaves it and
+        # still removes the record.
         game = self.make_game()
-        self.plant_game_link()
-        self.assertTrue(self.setup(game).ok)
         launcher = self.launcher_for(game)
         launcher.write_bytes(
             "the user replaced this file".encode("utf-8"))
+        firstrun.write_config(self.base, {
+            "version": 2, "game_dir": str(game),
+            "forge": FORGE_REL, "data_dir": None,
+            "launcher": str(launcher), "shortcut": None,
+            "shortcut_copy": None})
         result = self.unsetup()
         self.assertTrue(result.ok, result.message)
         self.assertTrue(launcher.exists())
@@ -1968,7 +1231,6 @@ class UnsetupTests(SetupCase):
             launcher.read_bytes(),
             "the user replaced this file".encode("utf-8"))
         self.assertIsNone(firstrun.read_config(self.base))
-
 
 class CleanupRecordTests(SetupCase):
     """The cleanup record is a joint product: setup writes
@@ -2015,9 +1277,13 @@ class CleanupRecordTests(SetupCase):
         self.assertNotEqual(self.forge_file.read_bytes(),
                             self.vanilla_bytes)
         record = self.read_record()
-        # setup's fields survived the handler's rewrite
-        self.assertEqual(record["shortcut_file"], GAME_LINK_NAME)
-        self.assertEqual(record["desktop"], str(self.desktop))
+        # setup's fields survived the handler's rewrite, and
+        # the record carries the 2.0.0 format version the DLL
+        # checks before it trusts the record's shape
+        self.assertEqual(record["version"], 2)
+        self.assertEqual(record["game_dir"], str(self.game))
+        self.assertEqual(record["dll"],
+                         str(self.game / "dxgi.dll"))
         self.assertEqual(len(record["forges"]), 1)
         entry = record["forges"][0]
         self.assertEqual(entry["forge"], FORGE_REL)
@@ -2034,13 +1300,15 @@ class CleanupRecordTests(SetupCase):
         self.apply_mods()
         record = self.read_record()
         self.assertEqual(len(record["forges"]), 1)
-        self.assertNotIn("shortcut_file", record)
+        self.assertNotIn("dll", record)
         self.plant_game_link()
         result = self.setup(self.game, data_dir=self.data)
         self.assertTrue(result.ok, result.message)
         record = self.read_record()
         self.assertEqual(len(record["forges"]), 1)
-        self.assertEqual(record["shortcut_file"], GAME_LINK_NAME)
+        self.assertEqual(record["dll"],
+                         str(self.game / "dxgi.dll"))
+        self.assertNotIn("shortcut_file", record)
 
     def test_restore_keeps_the_forge_listed(self):
         from forgehand.handler import Handler
@@ -2057,11 +1325,35 @@ class CleanupRecordTests(SetupCase):
         self.assertEqual(len(record["forges"]), 1)
         self.assertEqual(record["forges"][0]["forge"], FORGE_REL)
 
+    def test_record_marks_a_restored_forge_with_no_build(self):
+        # The record contract the DLL's absence path reads:
+        # after a restore, the forge's entry names no build
+        # in place (applied_sha256 is the empty string), so
+        # the DLL knows the game file should hold the vanilla
+        # bytes and nothing of ForgeHand's is outstanding.
+        from forgehand.handler import Handler
+        self.plant_game_link()
+        result = self.setup(self.game, data_dir=self.data)
+        self.assertTrue(result.ok, result.message)
+        self.apply_mods()
+        entry = self.read_record()["forges"][0]
+        self.assertNotEqual(entry["applied_sha256"], "")
+        result = Handler(self.game, FORGE_REL, self.data).restore()
+        self.assertTrue(result.ok, result.message)
+        record = self.read_record()
+        self.assertEqual(record["version"], 2)
+        entry = record["forges"][0]
+        self.assertEqual(entry["applied_sha256"], "")
+        self.assertEqual(entry["state"], "idle")
+        self.assertEqual(entry["vanilla_sha256"],
+                         hashlib.sha256(
+                             self.vanilla_bytes).hexdigest())
+
     def test_the_record_lives_in_the_data_folder(self):
         # the whole design in one check: the record and the
         # backups are in the data folder, so deleting the
         # program folder (the config goes with it) leaves the
-        # removal path everything it needs
+        # DLL's absence path everything it needs
         self.plant_game_link()
         result = self.setup(self.game, data_dir=self.data)
         self.assertTrue(result.ok, result.message)
@@ -2072,9 +1364,7 @@ class CleanupRecordTests(SetupCase):
         self.assertEqual(len(record["forges"]), 1)
         self.assertTrue(Path(record["forges"][0]["backup"])
                         .exists())
-        self.assertTrue(Path(record["shortcut_copy"]).exists())
-        self.assertTrue(
-            (self.game / firstrun.LAUNCHER_NAME).exists())
+        self.assertTrue((self.game / "dxgi.dll").exists())
 
     def test_cleanup_record_file_bytes_are_exact(self):
         # The launcher scans this file as text, and its
@@ -2099,14 +1389,18 @@ class CleanupRecordTests(SetupCase):
                             ensure_ascii=True).encode("utf-8"))
         self.assertTrue(all(byte < 128 for byte in raw))
 
-    def test_the_record_matches_the_launchers_text_format(self):
-        # The launcher reads cleanup.json as text with a
-        # small scanner: it looks for "key": " and reads to
-        # the closing quote, and it walks each forge entry's
-        # fields in a fixed order. This test reimplements
-        # that scan against a record the real setup and a
-        # real apply produced, so a change to the writer's
-        # formatting or field order fails here instead of
+    def test_the_record_matches_the_dlls_text_format(self):
+        # The DLL reads cleanup.json with a structural
+        # parser: it checks the top level shape and the
+        # record version, looks each forge entry's fields up
+        # by name in any order, and validates the hashes by
+        # shape. Field order and formatting are not part of
+        # that contract; the field names, the string shapes,
+        # the hash shapes and the version are. This test
+        # walks a record the real setup and a real apply
+        # produced field by field against the JSON the
+        # writer meant to write, so a change to the writer's
+        # field names or value shapes fails here instead of
         # silently breaking the removal on a user's machine.
         import json
         from forgehand.handler import sha256_file
@@ -2136,12 +1430,12 @@ class CleanupRecordTests(SetupCase):
                     i += 1
             return json.loads(f'"{text[p:i]}"'), i + 1
 
-        value, _ = scan(text, "launch_url")
-        self.assertEqual(value, record["launch_url"])
+        value, _ = scan(text, "game_dir")
+        self.assertEqual(value, record["game_dir"])
         value, _ = scan(text, "data_dir")
         self.assertEqual(value, record["data_dir"])
-        value, _ = scan(text, "shortcut_copy")
-        self.assertEqual(value, record["shortcut_copy"])
+        value, _ = scan(text, "dll")
+        self.assertEqual(value, record["dll"])
         pos = 0
         self.assertEqual(len(record["forges"]), 1)
         for entry in record["forges"]:
@@ -2157,83 +1451,6 @@ class CleanupRecordTests(SetupCase):
             # now in the game folder
             self.assertEqual(applied, sha256_file(self.forge_file))
             self.assertEqual(entry["state"], "applied")
-
-    def embedded_record(self):
-        # The record embedded in the launcher in the game
-        # folder, read back the way a reader has to: the
-        # string pieces of EmbeddedCleanupRecord, with the
-        # script's doubled quotes undoubled and joined, are
-        # the record's JSON text.
-        raw = (self.game / firstrun.LAUNCHER_NAME).read_bytes()
-        script = raw.decode("utf-16")
-        start = script.index("Function EmbeddedCleanupRecord")
-        end = script.index("End Function", start)
-        pieces = re.findall(r'text = text & "(.*)"',
-                            script[start:end])
-        text = "".join(p.replace('""', '"') for p in pieces)
-        return json.loads(text) if text else None
-
-    def test_record_carries_the_url_shortcuts_own_contents(self):
-        # The embedded fallback can only put an internet
-        # shortcut back from what the record holds, so the
-        # record carries the shortcut's text and the kept
-        # copy's hash next to the copy's path.
-        url_text = ("[InternetShortcut]\r\n"
-                    "URL=uplay://launch/1875/0\r\n")
-        (self.desktop / GAME_URL_NAME).write_bytes(
-            url_text.encode("utf-8"))
-        result = self.setup(self.game, data_dir=self.data)
-        self.assertTrue(result.ok, result.message)
-        record = self.read_record()
-        self.assertEqual(record["shortcut_text"], url_text)
-        self.assertEqual(
-            record["shortcut_sha256"],
-            hashlib.sha256(
-                url_text.encode("utf-8")).hexdigest())
-
-    def test_record_carries_the_lnk_shortcuts_properties(self):
-        self.plant_game_link()
-        result = self.setup(self.game, data_dir=self.data)
-        self.assertTrue(result.ok, result.message)
-        record = self.read_record()
-        self.assertEqual(record["shortcut_target"],
-                         ORIGINAL_PROPS["target"])
-        self.assertEqual(record["shortcut_arguments"],
-                         ORIGINAL_PROPS["arguments"])
-        self.assertEqual(record["shortcut_working_dir"],
-                         ORIGINAL_PROPS["working_dir"])
-        self.assertEqual(record["shortcut_icon"],
-                         ORIGINAL_PROPS["icon_location"])
-        self.assertEqual(record["shortcut_description"],
-                         ORIGINAL_PROPS["description"])
-        self.assertEqual(
-            record["shortcut_sha256"],
-            hashlib.sha256(b"stand-in shortcut").hexdigest())
-
-    def test_setup_embeds_the_record_in_the_launcher(self):
-        self.plant_game_link()
-        result = self.setup(self.game, data_dir=self.data)
-        self.assertTrue(result.ok, result.message)
-        embedded = self.embedded_record()
-        self.assertIsNotNone(embedded)
-        self.assertEqual(embedded["shortcut_file"],
-                         GAME_LINK_NAME)
-        self.assertEqual(embedded["forges"], [])
-        self.assertEqual(embedded, self.read_record())
-
-    def test_apply_refreshes_the_launchers_embedded_record(self):
-        from forgehand.handler import sha256_file
-        self.plant_game_link()
-        result = self.setup(self.game, data_dir=self.data)
-        self.assertTrue(result.ok, result.message)
-        self.apply_mods()
-        embedded = self.embedded_record()
-        self.assertIsNotNone(embedded)
-        self.assertEqual(len(embedded["forges"]), 1)
-        entry = embedded["forges"][0]
-        self.assertEqual(entry["applied_sha256"],
-                         sha256_file(self.forge_file))
-        self.assertEqual(embedded, self.read_record())
 
     def test_a_program_run_clears_the_absence_mark(self):
         from forgehand.handler import ABSENT_MARK_NAME, Handler
@@ -2294,15 +1511,15 @@ class CliTests(SetupCase):
         self.assertEqual(rc, 0)
         config = firstrun.read_config(self.base)
         self.assertEqual(config["game_dir"], str(game))
-        self.assertTrue(
-            self.fake.props[str(link)]["target"]
-            .endswith("wscript.exe"))
+        self.assertTrue((game / "dxgi.dll").exists())
+        self.assertEqual(self.fake.props[str(link)],
+                         ORIGINAL_PROPS)
         rc = self.run_cli(["unsetup"])
         self.assertEqual(rc, 0)
         self.assertIsNone(firstrun.read_config(self.base))
+        self.assertFalse((game / "dxgi.dll").exists())
         self.assertEqual(self.fake.props[str(link)],
                          ORIGINAL_PROPS)
-        self.assertFalse(self.launcher_for(game).exists())
 
     def test_uninstall_restores_and_removes_the_setup(self):
         game = self.make_real_game()
@@ -2318,18 +1535,62 @@ class CliTests(SetupCase):
         rc, out = self.run_cli_captured(["uninstall"])
         self.assertEqual(rc, 0, out)
         # the forge is back to the vanilla bytes, and the
-        # setup is gone: no record, no launcher, and the
-        # shortcut holds its original properties again
+        # install is gone: no record, no DLL, no installed
+        # program folder, and ForgeHand's state files in the
+        # data folder deleted (the Mods folder stays)
         self.assertEqual((game / FORGE_REL).read_bytes(),
                          vanilla)
         self.assertIsNone(firstrun.read_config(self.base))
-        self.assertFalse(self.launcher_for(game).exists())
+        self.assertFalse((game / "dxgi.dll").exists())
+        self.assertFalse((game / "forgehand").exists())
+        data = game / "ForgeHandData"
+        self.assertFalse((data / "cleanup.json").exists())
+        self.assertFalse((data / "backup").exists())
+        # the desktop shortcut was never ForgeHand's to touch
         self.assertEqual(self.fake.props[str(link)],
                          ORIGINAL_PROPS)
 
+    def test_uninstall_keeps_the_users_payloads(self):
+        # The payload files in the data folder's Mods folder
+        # are the user's, and uninstall never deletes them,
+        # even as it deletes ForgeHand's own state around them.
+        game = self.make_real_game()
+        self.plant_game_link()
+        self.assertEqual(
+            self.run_cli(["--game", str(game), "setup"]), 0)
+        payload = game / "ForgeHandData" / "Mods" \
+            / "0001_-_ACVI_Test_A.data"
+        payload.parent.mkdir(parents=True, exist_ok=True)
+        payload.write_bytes(b"the user's payload")
+        rc, out = self.run_cli_captured(["uninstall"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(payload.read_bytes(),
+                         b"the user's payload")
+
+    def test_uninstall_leaves_a_foreign_dll(self):
+        # The DLL cannot be verified as ForgeHand's, so it
+        # is left, the record is kept, and the uninstall
+        # stops before wiping the state files: it reports
+        # itself not fully done instead of stranding the DLL
+        # with no record left to remove it by.
+        game = self.make_real_game()
+        self.plant_game_link()
+        self.assertEqual(
+            self.run_cli(["--game", str(game), "setup"]), 0)
+        (game / "dxgi.dll").write_bytes(b"a changed dll")
+        rc, out = self.run_cli_captured(["uninstall"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("left in place", out)
+        self.assertIn("not fully uninstalled", out)
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         b"a changed dll")
+        self.assertIsNotNone(firstrun.read_config(self.base))
+        self.assertTrue(
+            (game / "ForgeHandData" / "cleanup.json").exists())
+
     def test_uninstall_stops_when_a_forge_cannot_be_put_back(self):
         game = self.make_real_game()
-        link = self.plant_game_link()
+        self.plant_game_link()
         self.assertEqual(
             self.run_cli(["--game", str(game), "setup"]), 0)
         self.assertEqual(
@@ -2344,10 +1605,8 @@ class CliTests(SetupCase):
         self.assertEqual(rc, 1)
         self.assertIn("uninstall stopped", out)
         self.assertIsNotNone(firstrun.read_config(self.base))
-        self.assertTrue(self.launcher_for(game).exists())
-        self.assertTrue(
-            self.fake.props[str(link)]["target"]
-            .endswith("wscript.exe"))
+        self.assertTrue((game / "dxgi.dll").exists())
+        self.assertTrue((game / "forgehand").is_dir())
         self.assertEqual((game / FORGE_REL).read_bytes(),
                          b"updated game bytes")
 
@@ -2355,15 +1614,14 @@ class CliTests(SetupCase):
         # Nothing was ever applied: the restore has nothing
         # to do, and the undo still goes ahead.
         game = self.make_game()
-        link = self.plant_game_link()
+        self.plant_game_link()
         self.assertEqual(
             self.run_cli(["--game", str(game), "setup"]), 0)
         rc, out = self.run_cli_captured(["uninstall"])
         self.assertEqual(rc, 0, out)
         self.assertIsNone(firstrun.read_config(self.base))
-        self.assertFalse(self.launcher_for(game).exists())
-        self.assertEqual(self.fake.props[str(link)],
-                         ORIGINAL_PROPS)
+        self.assertFalse((game / "dxgi.dll").exists())
+        self.assertFalse((game / "forgehand").exists())
 
     def test_uninstall_when_never_set_up(self):
         rc, out = self.run_cli_captured(["uninstall"])
@@ -2389,7 +1647,7 @@ class CliTests(SetupCase):
             rc, out = self.run_cli_captured(["setup"])
         self.assertEqual(rc, 1)
         self.assertIsNone(firstrun.read_config(self.base))
-        self.assertFalse(self.launcher_for(game).exists())
+        self.assertFalse((game / "dxgi.dll").exists())
 
     def test_setup_detection_counts_a_folder_named_twice_once(self):
         game = self.make_game()
@@ -2434,7 +1692,9 @@ class CliTests(SetupCase):
             rc, out = self.run_cli_captured([])
         self.assertEqual(rc, 0, out)
         self.assertIn(str(game), out)
+        self.assertIn("dxgi.dll", out)
         self.assertIn("forgehand uninstall", out)
+        self.assertNotIn("shortcut", out.lower())
 
     def test_no_arguments_runs_setup_when_nothing_is_recorded(self):
         game = self.make_game()
@@ -2527,6 +1787,161 @@ class CliTests(SetupCase):
                            "--no-launch"])
         self.assertEqual(rc, 0)
         self.assertNotEqual(forge_file.read_bytes(), original)
+
+    def test_sync_command_applies_restores_and_reports(self):
+        # The DLL contract: sync performs the multi-forge
+        # sync and nothing else. A changed mod set rebuilds,
+        # an emptied Mods folder restores, and an unchanged
+        # set is a no-op; every one of those exits 0.
+        from test_forgehand import build_fixture_forge, mod_payload
+        game = self.make_real_game()
+        self.plant_game_link()
+        vanilla = (game / FORGE_REL).read_bytes()
+        self.assertEqual(
+            self.run_cli(["--game", str(game), "setup"]), 0)
+        mods = game / "ForgeHandData" / "Mods"
+        mods.mkdir(parents=True, exist_ok=True)
+        payload = mods / "0001_-_ACVI_Test_A.data"
+        payload.write_bytes(mod_payload({111: b"CHANGED" * 20}))
+        rc, out = self.run_cli_captured(["sync"])
+        self.assertEqual(rc, 0, out)
+        self.assertNotEqual((game / FORGE_REL).read_bytes(),
+                            vanilla)
+        built = (game / FORGE_REL).read_bytes()
+        rc, out = self.run_cli_captured(["sync"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((game / FORGE_REL).read_bytes(), built)
+        payload.unlink()
+        rc, out = self.run_cli_captured(["sync"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((game / FORGE_REL).read_bytes(),
+                         vanilla)
+
+    def test_sync_command_failure_exits_one(self):
+        # A forge that matches neither the recorded original
+        # nor the recorded build fails the sync, and the exit
+        # code is what the DLL acts on: nonzero, game stopped.
+        game = self.make_real_game()
+        self.plant_game_link()
+        self.assertEqual(
+            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.assertEqual(
+            self.run_cli(["--game", str(game), "apply", "--mod",
+                          str(self.payload_file())]), 0)
+        (game / FORGE_REL).write_bytes(b"updated game bytes")
+        rc, out = self.run_cli_captured(["sync"])
+        self.assertEqual(rc, 1)
+        self.assertIn("sync failed", out)
+        self.assertEqual((game / FORGE_REL).read_bytes(),
+                         b"updated game bytes")
+
+    def test_sync_command_under_a_held_lock_exits_three(self):
+        # The other half of the DLL contract: two game
+        # processes starting together both run a sync, and
+        # the one that finds the run lock held by the live
+        # first sync stands down with exit 3, which the DLL
+        # treats as "the game may start", not as a failure.
+        # Both sync routes (every forge, and one named forge)
+        # answer the same way.
+        game = self.make_real_game()
+        self.plant_game_link()
+        self.assertEqual(
+            self.run_cli(["--game", str(game), "setup"]), 0)
+        data = game / "ForgeHandData"
+        lock = RunLock(data)
+        lock.acquire()
+        try:
+            rc, out = self.run_cli_captured(["sync"])
+            self.assertEqual(rc, 3, out)
+            self.assertIn("another ForgeHand sync is already "
+                          "running", out)
+            self.assertIn("standing down", out)
+            self.assertNotIn("sync failed", out)
+            rc, out = self.run_cli_captured(
+                ["--forge", FORGE_REL, "sync"])
+            self.assertEqual(rc, 3, out)
+            self.assertIn("standing down", out)
+            # the log carries the standing down line too
+            log = (data / "forgehand.log").read_text(
+                encoding="utf-8")
+            self.assertIn("another ForgeHand sync is already "
+                          "running, so this sync is standing "
+                          "down", log)
+        finally:
+            lock.release()
+
+    def test_launch_command_under_a_held_lock_exits_three(self):
+        # Launch shares the sync result with sync, so the
+        # already running case has one meaning in both
+        # commands: exit 3 and the standing down message,
+        # with launch adding that the game was not launched.
+        # (Before the fix, launch mapped the same result to
+        # exit 1 and "launch stopped".)
+        game = self.make_real_game()
+        self.plant_game_link()
+        self.assertEqual(
+            self.run_cli(["--game", str(game), "setup"]), 0)
+        data = game / "ForgeHandData"
+        lock = RunLock(data)
+        lock.acquire()
+        try:
+            rc, out = self.run_cli_captured(
+                ["launch", "--no-launch"])
+            self.assertEqual(rc, 3, out)
+            self.assertIn("another ForgeHand sync is already "
+                          "running", out)
+            self.assertIn("standing down", out)
+            self.assertIn("the game was not launched", out)
+            self.assertNotIn("launch stopped", out)
+        finally:
+            lock.release()
+
+    def test_sync_command_takes_over_a_stale_lock(self):
+        # A lock left behind by a run that stopped is stale,
+        # not held: the sync takes it over and runs, and the
+        # exit code is the sync's own result (here a real
+        # apply, exit 0), never the standing down code.
+        from test_forgehand import mod_payload
+        game = self.make_real_game()
+        self.plant_game_link()
+        vanilla = (game / FORGE_REL).read_bytes()
+        self.assertEqual(
+            self.run_cli(["--game", str(game), "setup"]), 0)
+        mods = game / "ForgeHandData" / "Mods"
+        mods.mkdir(parents=True, exist_ok=True)
+        (mods / "0001_-_ACVI_Test_A.data").write_bytes(
+            mod_payload({111: b"CHANGED" * 20}))
+        data = game / "ForgeHandData"
+        stale = time.time() - LOCK_STALE_SECONDS - 60
+        (data / LOCK_NAME).write_text(f"{stale}\n",
+                                      encoding="ascii",
+                                      newline="")
+        rc, out = self.run_cli_captured(["sync"])
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("standing down", out)
+        self.assertNotEqual((game / FORGE_REL).read_bytes(),
+                            vanilla)
+        # the taken over lock was released at the end
+        self.assertFalse((data / LOCK_NAME).exists())
+
+    def test_sync_command_ordinary_failure_never_exits_three(self):
+        # An ordinary sync failure is exit 1, and only the
+        # held lock case may ever produce 3: the DLL stops
+        # the game on 1 and lets it start on 3, so a failure
+        # wearing 3 would launch an unsynced game.
+        game = self.make_real_game()
+        self.plant_game_link()
+        self.assertEqual(
+            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.assertEqual(
+            self.run_cli(["--game", str(game), "apply", "--mod",
+                          str(self.payload_file())]), 0)
+        (game / FORGE_REL).write_bytes(b"updated game bytes")
+        rc, out = self.run_cli_captured(["sync"])
+        self.assertEqual(rc, 1)
+        self.assertNotEqual(rc, 3)
+        self.assertIn("sync failed", out)
+        self.assertNotIn("standing down", out)
 
     def test_explicit_game_wins_over_the_record(self):
         from test_forgehand import build_fixture_forge

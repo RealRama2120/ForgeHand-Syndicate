@@ -1,0 +1,66 @@
+; Export list for the ForgeHand dxgi proxy.
+; The names are the full export set of the real dxgi.dll,
+; taken from the symbol table of the mingw-w64 import
+; library for dxgi, plus DXGIDeclareAdapterRemovalSupport1,
+; which current Windows SDK builds of dxgi.dll carry and
+; the import library does not list.
+LIBRARY dxgi
+EXPORTS
+    ApplyCompatResolutionQuirking
+    CompatString
+    CompatValue
+    CreateDXGIFactory
+    CreateDXGIFactory1
+    CreateDXGIFactory2
+    D3DKMTCloseAdapter
+    D3DKMTCreateAllocation
+    D3DKMTCreateContext
+    D3DKMTCreateDevice
+    D3DKMTCreateSynchronizationObject
+    D3DKMTDestroyAllocation
+    D3DKMTDestroyContext
+    D3DKMTDestroyDevice
+    D3DKMTDestroySynchronizationObject
+    D3DKMTEscape
+    D3DKMTGetContextSchedulingPriority
+    D3DKMTGetDeviceState
+    D3DKMTGetDisplayModeList
+    D3DKMTGetMultisampleMethodList
+    D3DKMTGetRuntimeData
+    D3DKMTGetSharedPrimaryHandle
+    D3DKMTLock
+    D3DKMTOpenAdapterFromHdc
+    D3DKMTOpenResource
+    D3DKMTPresent
+    D3DKMTQueryAdapterInfo
+    D3DKMTQueryAllocationResidency
+    D3DKMTQueryResourceInfo
+    D3DKMTRender
+    D3DKMTSetAllocationPriority
+    D3DKMTSetContextSchedulingPriority
+    D3DKMTSetDisplayMode
+    D3DKMTSetDisplayPrivateDriverFormat
+    D3DKMTSetGammaRamp
+    D3DKMTSetVidPnSourceOwner
+    D3DKMTSignalSynchronizationObject
+    D3DKMTUnlock
+    D3DKMTWaitForSynchronizationObject
+    D3DKMTWaitForVerticalBlankEvent
+    DXGID3D10CreateDevice
+    DXGID3D10CreateLayeredDevice
+    DXGID3D10ETWRundown
+    DXGID3D10GetLayeredDeviceSize
+    DXGID3D10RegisterLayers
+    DXGIDeclareAdapterRemovalSupport
+    DXGIDeclareAdapterRemovalSupport1
+    DXGIDumpJournal
+    DXGIGetDebugInterface1
+    DXGIReportAdapterConfiguration
+    DXGIRevertToSxS
+    OpenAdapter10
+    OpenAdapter10_2
+    PIXBeginCapture
+    PIXEndCapture
+    PIXGetCaptureState
+    SetAppCompatStringPointer
+    UpdateHMDEmulationStatus

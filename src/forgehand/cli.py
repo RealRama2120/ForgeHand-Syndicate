@@ -1,31 +1,51 @@
 """CLI: forgehand [--game DIR] [--forge REL] [--data-dir DIR] COMMAND
 
 Commands:
-  setup                               first run: record the game
-                                      folder next to the program,
-                                      put the launcher file in the
-                                      game folder, and point the
-                                      game's own desktop shortcut
-                                      at it. With no --game, the
+  setup                               first run: install the
+                                      ForgeHand program folder and
+                                      the package's dxgi.dll into
+                                      the game folder, and record
+                                      the setup next to the program.
+                                      With no --game, the
                                       game folder is looked for
                                       (the Epic launcher's install
                                       records, Ubisoft Connect's
                                       registry entry) and the one
                                       folder found is confirmed
                                       before it is used
-  unsetup                             put the game's shortcut back
-                                      the way it was and remove
-                                      the launcher and the
-                                      recorded setup; nothing else
+  unsetup                             undo the install wiring:
+                                      remove ForgeHand's dxgi.dll
+                                      (hash checked) and any 1.x
+                                      shortcut wiring still present,
+                                      and remove the recorded setup;
+                                      the forges are left as they are
   uninstall                           remove ForgeHand in one
                                       command: put the vanilla
                                       forges back first, then undo
-                                      the setup (the shortcut back
-                                      the way it was, the launcher
-                                      and the recorded setup
-                                      removed). Stops before
+                                      the setup (dxgi.dll and the
+                                      recorded setup removed, and
+                                      ForgeHand's own state files
+                                      with them). Stops before
                                       undoing anything when a
                                       forge cannot be put back
+  sync [--mods DIR]                   sync the game with the mods
+                                      folder and exit; never
+                                      launches anything. This is
+                                      the command the dxgi.dll in
+                                      the game folder runs at each
+                                      game launch: exit 0 means the
+                                      game may start, exit 3 means
+                                      another sync is already
+                                      running so this one stood
+                                      down and the game may still
+                                      start, and any other failure
+                                      exit means it must not.
+                                      Without --forge, every forge
+                                      in the game folder is synced
+                                      and each payload goes to the
+                                      one forge that holds its
+                                      entry; with --forge, only
+                                      that one forge is synced
   apply --mod PATH [--mod PATH ...]   build the merged forge from the
                                       vanilla original and put it in
                                       place (each PATH is a .data
@@ -37,22 +57,19 @@ Commands:
                                       --forge, only that one forge
   status                              say what state things are in
   launch [--mods DIR] [--no-launch]   sync the game with the mods
-                                      folder, then launch the game
-                                      (this is the launch trigger:
-                                      after setup, the game's own
-                                      shortcut runs it for you).
-                                      Without --forge,
-                                      every forge in the game folder
-                                      is synced and each payload goes
-                                      to the one forge that holds
-                                      its entry; with --forge, only
-                                      that one forge is synced.
+                                      folder, then launch the game.
+                                      Kept for command line use;
+                                      after setup, the dxgi.dll in
+                                      the game folder runs the sync
+                                      at every launch on its own.
 
 --game can be left out once setup has recorded the game folder;
 an explicit --game always wins over the recorded one. The same
 goes for --forge and --data-dir.
 
-Exit codes: 0 ok, 1 failure, 2 usage error.
+Exit codes: 0 ok, 1 failure, 2 usage error. The sync
+command also has exit 3: another sync is already running,
+so that sync stood down and the game may start.
 """
 from __future__ import annotations
 
@@ -95,6 +112,19 @@ def cmd_launch(args, handler) -> int:
     mods_dir = args.mods or str(handler.data_dir / "Mods")
     result = handler.sync(mods_dir)
     if not result.ok:
+        if result.already_running:
+            # The shared sync result has one meaning in both
+            # commands: another sync is already running, so
+            # this one stands down with exit 3, the same as
+            # cmd_sync. Launch adds only that the game was
+            # not launched from this invocation; the sync
+            # already running will finish the work.
+            print("another ForgeHand sync is already "
+                  "running, so this launch is standing down")
+            print("the sync already running will finish "
+                  "the work")
+            print("the game was not launched")
+            return 3
         print(f"launch stopped: {result.message}")
         print("the game was not launched; the reason is in the log")
         return 1
@@ -128,6 +158,44 @@ def cmd_launch(args, handler) -> int:
     return 0
 
 
+def cmd_sync(args, handler) -> int:
+    """Sync only, and report through the exit code.
+
+    This is the command the dxgi.dll in the game folder runs
+    at each game launch: the same multi-forge sync the launch
+    command performs, with nothing launched afterwards. Exit
+    0 means the sync succeeded (a rebuild, a restore, or
+    nothing to do) and the game may start. Exit 3 means
+    another ForgeHand sync is already in progress (the run
+    lock is held by a live run), so this sync stood down and
+    the game may still start: the sync already running will
+    finish the work. Any other failure exit means the game
+    must not start, and the reason is in the log. The sync
+    logic itself is the handler's, shared with launch; this
+    command only wires the arguments and the exit code.
+    """
+    mods_dir = args.mods or str(handler.data_dir / "Mods")
+    result = handler.sync(mods_dir)
+    if not result.ok:
+        if result.already_running:
+            print("another ForgeHand sync is already "
+                  "running, so this sync is standing down")
+            print("the sync already running will finish "
+                  "the work")
+            return 3
+        print(f"sync failed: {result.message}")
+        print("the reason is in the log")
+        return 1
+    print(result.message)
+    for c in result.conflicts:
+        print(f"conflict: entry {c.entry_number} ({c.entry_name}), "
+              f"resource {c.file_id}: {', '.join(c.contenders)} "
+              f"changed it; {c.winner} won (later in load order)")
+    for r in result.refused:
+        print(f"skipped: {r.name}: {r.reason}")
+    return 0
+
+
 def cmd_status(args, handler) -> int:
     for line in handler.status():
         print(line)
@@ -138,8 +206,8 @@ def _ask_yes(prompt) -> bool:
     """Ask a yes or no question on the console. Enter alone
     means yes; only an explicit no (n or no, in any case)
     declines. An answer that cannot be read at all (the
-    input is closed) counts as no: setup rewires the game's
-    shortcut, and that should never happen on an answer
+    input is closed) counts as no: setup installs files into
+    the game folder, and that should never happen on an answer
     nobody gave."""
     try:
         answer = input(prompt)
@@ -196,17 +264,27 @@ def cmd_unsetup(args) -> int:
 def cmd_uninstall(args) -> int:
     """Remove ForgeHand in one command: put the vanilla
     forges back first (the same hash checked restore the
-    restore command runs), then undo the setup.
+    restore command runs), then undo the setup, then remove
+    ForgeHand's own state files and the program folder it
+    installed in the game folder.
 
     The order is the safety. If a forge cannot be put back
     (it matches neither the recorded original nor the build
     ForgeHand put in place: the game update or repair case),
     the restore reports failure and the uninstall stops
-    there, with the shortcut and the setup left exactly as
-    they are, so the install is never half removed while a
-    forge sits in a state ForgeHand cannot account for.
-    When nothing was ever applied, the restore has nothing
-    to do and the undo goes ahead.
+    there, with the DLL and the setup left exactly as they
+    are, so the install is never half removed while a forge
+    sits in a state ForgeHand cannot account for. When
+    nothing was ever applied, the restore has nothing to do
+    and the undo goes ahead.
+
+    The state files are ForgeHand's own (journals, backups,
+    the log, the cleanup record); the user's payload files
+    in the data folder's Mods folder are never deleted. The
+    installed program folder in the game folder is removed
+    too, unless the running program itself lives in it: then
+    it is left, and the closing message says it can be
+    deleted by hand.
     """
     try:
         config = firstrun.read_config(firstrun.program_dir())
@@ -223,23 +301,46 @@ def cmd_uninstall(args) -> int:
     result = MultiForgeSync(game, data_dir).restore()
     if not result.ok:
         print(f"uninstall stopped: {result.message}. The "
-              "shortcut and the setup were left as they are; "
+              "DLL and the setup were left as they are; "
               "sort out the problem above and run uninstall "
               "again.")
         return 1
     print(f"forges put back: {result.message}")
-    print("putting the shortcut back and removing the "
-          "setup ...")
+    print("removing the install ...")
     removed = firstrun.remove_setup(firstrun.program_dir(),
                                     firstrun.desktop_dir())
     if not removed.ok:
         print(f"uninstall failed: {removed.message}")
         return 1
     print(removed.message)
-    print("ForgeHand is uninstalled. The ForgeHandData "
-          "folder in the game folder and the folder this "
-          "program lives in can be deleted by hand; nothing "
-          "in them is needed any more.")
+    try:
+        kept = firstrun.read_config(firstrun.program_dir())
+    except firstrun.SetupError:
+        kept = None
+    if kept is not None:
+        # remove_setup kept the record because the DLL in the
+        # game folder could not be verified as ForgeHand's
+        # and was left in place. The uninstall is not done:
+        # wiping the state files now would take the cleanup
+        # record (the other copy of the DLL hash) with them
+        # and strand that DLL for good.
+        print("ForgeHand is not fully uninstalled: the "
+              "dxgi.dll in the game folder was left in place, "
+              "so the setup record was kept and the rest of "
+              "the removal was not done. Deal with that file, "
+              "then run uninstall again.")
+        return 1
+    for note in firstrun.remove_install_state(game, data_dir):
+        print(note)
+    if firstrun.remove_game_program_folder(
+            game, firstrun.program_dir()):
+        print("the forgehand folder ForgeHand installed in "
+              "the game folder was removed")
+        print("ForgeHand is uninstalled.")
+    else:
+        print("ForgeHand is uninstalled. The folder this "
+              "program lives in can be deleted by hand; "
+              "nothing in it is needed any more.")
     return 0
 
 
@@ -255,27 +356,39 @@ def build_parser():
     p.add_argument("--forge", default=None,
                    help="forge file inside the game folder; for "
                         "apply and status it defaults to "
-                        f"{DEFAULT_FORGE}; for launch and restore, "
-                        "leaving it out covers every forge in the "
-                        "game folder")
+                        f"{DEFAULT_FORGE}; for launch, sync and "
+                        "restore, leaving it out covers every forge "
+                        "in the game folder")
     p.add_argument("--data-dir", default=None,
                    help="where backups, the journal and the log live "
                         "(default: a ForgeHandData folder in the "
                         "game folder)")
     sub = p.add_subparsers(dest="command", required=True)
-    su = sub.add_parser("setup", help="first run: record the game "
-                                      "folder and point the game's "
-                                      "own shortcut at ForgeHand")
+    su = sub.add_parser("setup", help="first run: install the "
+                                      "program folder and dxgi.dll "
+                                      "into the game folder and "
+                                      "record the setup")
     su.set_defaults(func=cmd_setup)
-    un = sub.add_parser("unsetup", help="put the game's shortcut "
-                                        "back and remove the "
-                                        "recorded setup")
+    un = sub.add_parser("unsetup", help="undo the install wiring: "
+                                        "remove ForgeHand's dxgi.dll "
+                                        "and the recorded setup; "
+                                        "the forges are left as "
+                                        "they are")
     un.set_defaults(func=cmd_unsetup)
     ui = sub.add_parser("uninstall", help="remove ForgeHand: put "
                                           "the vanilla forges "
                                           "back, then undo the "
                                           "setup")
     ui.set_defaults(func=cmd_uninstall)
+    sy = sub.add_parser("sync", help="sync the mods folder with "
+                                     "the game forges and exit; "
+                                     "never launches anything (this "
+                                     "is what dxgi.dll runs at "
+                                     "each game launch)")
+    sy.add_argument("--mods", default=None,
+                    help="folder holding the mod payloads (default: "
+                         "a Mods folder inside the data folder)")
+    sy.set_defaults(func=cmd_sync)
     a = sub.add_parser("apply", help="apply mods and rebuild the forge")
     a.add_argument("--mod", action="append", required=True,
                    help="a .data payload or a folder of payloads; "
@@ -360,8 +473,9 @@ def _no_arguments() -> int:
     if config is not None:
         print("ForgeHand is set up for the game folder "
               f"{config.get('game_dir')}.")
-        print("Launch the game through its desktop shortcut "
-              "and ForgeHand syncs your mods first.")
+        print("ForgeHand's dxgi.dll is in the game folder: "
+              "launch the game the way you always do and "
+              "ForgeHand syncs your mods first.")
         print("To remove ForgeHand: forgehand uninstall")
         _wait_for_enter()
         return 0
@@ -384,10 +498,11 @@ def main(argv=None) -> int:
     # Fill in what the command line left out from the setup
     # record, when there is one. Explicit flags always win. The
     # recorded forge fills in the single-forge commands only:
-    # launch syncs every forge unless --forge was passed, and
-    # restore puts every forge back unless --forge was passed.
+    # launch and sync sync every forge unless --forge was
+    # passed, and restore puts every forge back unless
+    # --forge was passed.
     if args.game is None or args.data_dir is None or \
-            (args.command not in ("launch", "restore")
+            (args.command not in ("launch", "restore", "sync")
              and args.forge is None):
         try:
             config = firstrun.read_config(firstrun.program_dir())
@@ -413,14 +528,14 @@ def main(argv=None) -> int:
                 args.game = config.get("game_dir")
             if args.data_dir is None:
                 args.data_dir = config.get("data_dir")
-            if args.command not in ("launch", "restore") and \
+            if args.command not in ("launch", "restore", "sync") and \
                     args.forge is None:
                 args.forge = config.get("forge")
     if args.game is None:
         print("forgehand: the game folder is needed: pass "
               "--game DIR, or run setup first")
         return 2
-    if args.command in ("launch", "restore") and \
+    if args.command in ("launch", "restore", "sync") and \
             args.forge is None:
         syncer = MultiForgeSync(args.game, args.data_dir)
         return args.func(args, syncer)

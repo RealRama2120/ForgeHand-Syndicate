@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -36,7 +37,7 @@ from forgehand.cli import main as cli_main
 from forgehand.handler import (LOCK_NAME, LOCK_STALE_SECONDS,
                                Handler, HandlerError, RunLock,
                                _fsync, read_cleanup_record,
-                               sha256_file)
+                               sha256_file, write_cleanup_record)
 from forgehand.multiforge import MultiForgeSync
 from test_forgehand import (build_fixture_forge,
                             build_root_fixture_forge, mod_payload,
@@ -246,6 +247,83 @@ class CleanupRecordGuardTests(GuardCase):
         self.assertIn("the cleanup record is damaged",
                       self.log_text())
 
+    def test_a_carried_entry_with_a_bad_hash_is_dropped(self):
+        # An entry carried forward from the previous record
+        # is validated like a rebuilt one: a bad hash shape
+        # would make the DLL fail the whole record, so the
+        # refresh drops the entry and logs the forge's name
+        # instead of emitting it again.
+        self.apply_one_mod()
+        record = read_cleanup_record(self.data)
+        record["forges"][0]["vanilla_sha256"] = "not-a-hash"
+        write_cleanup_record(self.data, record)
+        self.handler.journal_path.write_bytes(b"not json {")
+        self.handler._refresh_cleanup_record()
+        record = read_cleanup_record(self.data)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["forges"], [])
+        self.assertIn("cleanup record entry for",
+                      self.log_text())
+        self.assertIn("was dropped", self.log_text())
+
+    def test_a_journal_with_a_bad_hash_writes_no_entry(self):
+        # A journal whose vanilla hash is not 64 hex
+        # characters (a damaged or hand edited journal)
+        # produces no record entry from that journal: the
+        # entry built from it is the shape the DLL would
+        # reject whole, so it is dropped with a log line
+        # naming the forge, and the bad value never reaches
+        # the record. The entry the record already held for
+        # the forge (built when the journal was good, and
+        # itself validated) is what stays.
+        self.apply_one_mod()
+        good = read_cleanup_record(self.data)["forges"][0]
+        journal = json.loads(
+            self.handler.journal_path.read_text(
+                encoding="utf-8"))
+        journal["vanilla_sha256"] = "xyz"
+        self.handler.journal_path.write_text(
+            json.dumps(journal), encoding="utf-8")
+        self.handler._refresh_cleanup_record()
+        record = read_cleanup_record(self.data)
+        self.assertIsNotNone(record)
+        self.assertEqual(len(record["forges"]), 1)
+        self.assertEqual(record["forges"][0]["vanilla_sha256"],
+                         good["vanilla_sha256"])
+        self.assertNotEqual(
+            record["forges"][0]["vanilla_sha256"], "xyz")
+        self.assertIn("no record entry was written",
+                      self.log_text())
+        self.assertTrue(self.handler.journal_path.exists())
+
+    def test_a_future_lock_stamp_is_clamped_before_ageing(self):
+        # A lock stamped far in the future (a clock set
+        # forward during a run, a hand edited file) is
+        # clamped to now before it is aged, the rule the
+        # dxgi.dll applies too: it blocks like a fresh lock
+        # taken now, and the blocked message's clearing time
+        # is counted from now, not from the future stamp
+        # (unclamped, it would name a time years away).
+        self.data.mkdir(parents=True, exist_ok=True)
+        lock_path = self.data / LOCK_NAME
+        future = time.time() + 10 * 365 * 24 * 60 * 60
+        lock_path.write_text(f"{future}\n", encoding="ascii",
+                             newline="")
+        lock = RunLock(self.data)
+        with self.assertRaises(HandlerError) as caught:
+            lock.acquire()
+        message = str(caught.exception)
+        self.assertIn("another ForgeHand run is in progress",
+                      message)
+        expected = {
+            datetime.fromtimestamp(
+                time.time() + LOCK_STALE_SECONDS + drift
+            ).strftime("%H:%M")
+            for drift in (0, 60, 120)}
+        self.assertTrue(
+            any(f"by about {t}" in message for t in expected),
+            message)
+
 
 class NoOpBackupTests(GuardCase):
     """A sync that changes nothing still has to know the
@@ -325,6 +403,31 @@ class RunLockTests(GuardCase):
         result = self.handler.apply([mod])
         self.assertTrue(result.ok, result.message)
         self.assertFalse(lock.exists())
+
+    def test_the_stale_window_is_pinned_by_fixed_ages(self):
+        # The two ages here are plain seconds on purpose, not
+        # derived from LOCK_STALE_SECONDS: the mutation check
+        # found the window was pinned only by a constant
+        # assertion, while the behavioural tests computed
+        # their ages from the constant itself and adapted to
+        # a regressed value. The window is twenty minutes
+        # (four five-minute heartbeats). A lock stamped 25
+        # minutes ago with no refresh since is a dead run and
+        # is taken over; at the old two-hour window this lock
+        # would still block, and this test would fail. A lock
+        # stamped 10 minutes ago may belong to a live run
+        # between heartbeats and still blocks.
+        lock = self.plant_lock(age_seconds=25 * 60)
+        mod = self.write_mod(MOD_NAME,
+                             mod_payload({111: b"CHANGED" * 20}))
+        result = self.handler.apply([mod])
+        self.assertTrue(result.ok, result.message)
+        self.assertFalse(lock.exists())
+        self.plant_lock(age_seconds=10 * 60)
+        result = self.handler.apply([mod])
+        self.assertFalse(result.ok)
+        self.assertIn("another ForgeHand run is in progress",
+                      result.message)
 
     def test_the_lock_is_released_after_a_run(self):
         self.apply_one_mod()
@@ -565,6 +668,70 @@ class InstallRetryTests(GuardCase):
             digest = self.handler._hash_with_retry(self.forge_file)
         self.assertEqual(digest, real_hash(self.forge_file))
         self.assertEqual(len(calls), 3)
+
+
+class SwapWindowTests(GuardCase):
+    """The window between the unknown-bytes check and the
+    swap: a store update or repair landing while a build is
+    being made must never be overwritten by that build, and
+    a swap is only claimed once its bytes are on disk."""
+
+    def tamper_during(self, state):
+        """Patch the journal write so the forge is replaced
+        by outside bytes at the moment the run marks itself
+        as swapping: after the check at the top of the run,
+        before the swap itself."""
+        real_write = self.handler._write_journal
+
+        def spy(journal):
+            real_write(journal)
+            if journal.get("state") == state:
+                self.forge_file.write_bytes(b"store update bytes")
+
+        return mock.patch.object(self.handler, "_write_journal",
+                                 spy)
+
+    def test_apply_rechecks_right_before_the_swap(self):
+        mod = self.write_mod(MOD_NAME,
+                             mod_payload({111: b"CHANGED" * 20}))
+        with self.tamper_during("applying"):
+            result = self.handler.apply([mod])
+        self.assertFalse(result.ok)
+        self.assertIn("matches neither", result.message)
+        # the outside bytes are still there: the build made
+        # from the old backup was not put over them
+        self.assertEqual(self.forge_file.read_bytes(),
+                         b"store update bytes")
+
+    def test_restore_rechecks_right_before_the_swap(self):
+        self.apply_one_mod()
+        with self.tamper_during("restoring"):
+            result = self.handler.restore()
+        self.assertFalse(result.ok)
+        self.assertIn("matches neither", result.message)
+        self.assertEqual(self.forge_file.read_bytes(),
+                         b"store update bytes")
+
+    def test_install_file_fsyncs_the_temp_before_replacing(self):
+        src = self.tmp / "src.bin"
+        src.write_bytes(b"x" * 100)
+        dst = self.tmp / "dst.bin"
+        with mock.patch("forgehand.handler._fsync") as fsync:
+            self.handler._install_file(src, dst)
+        self.assertEqual(dst.read_bytes(), b"x" * 100)
+        self.assertIn(
+            mock.call(dst.with_name(dst.name + ".forgehand-new")),
+            fsync.call_args_list)
+
+    def test_stale_window_is_a_small_multiple_of_the_heartbeat(self):
+        # The stale window is what a crashed run locks later
+        # launches out for, and the DLL stops the game on a
+        # failed sync: four missed heartbeats (twenty
+        # minutes) is the line between a slow run and a dead
+        # one, not two hours.
+        from forgehand.handler import LOCK_HEARTBEAT_SECONDS
+        self.assertEqual(LOCK_STALE_SECONDS,
+                         4 * LOCK_HEARTBEAT_SECONDS)
 
 
 class LogSafetyTests(unittest.TestCase):
