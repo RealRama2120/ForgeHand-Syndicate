@@ -115,16 +115,28 @@ jobs:
           # the forgehand folder in the package, as it does in
           # the release zip, and setup against a stand-in game
           # folder must land both the DLL and the forgehand
-          # folder in the game folder.
-          Copy-Item dxgi.dll dist\dxgi.dll
+          # folder in the game folder. The setup run happens
+          # from a copy of the program folder, never from the
+          # shipped one: setup writes its record next to the
+          # program it runs from, and a record written here
+          # would ship in the zip and tell every download the
+          # program is already set up for this temp folder.
+          $smoke = "$env:TEMP\fh-smoke-dist"
+          Copy-Item -Recurse dist\forgehand $smoke
+          Copy-Item dxgi.dll "$env:TEMP\dxgi.dll"
           $game = "$env:TEMP\fh-smoke-game"
           New-Item -ItemType Directory -Force -Path "$game\dlc_14" | Out-Null
           New-Item -ItemType File -Force -Path "$game\ACS.exe" | Out-Null
           New-Item -ItemType File -Force -Path "$game\dlc_14\DataPC_14_dlc.forge" | Out-Null
-          dist\forgehand\forgehand.exe --game "$game" setup
+          & "$smoke\forgehand.exe" --game "$game" setup
           if (-not (Test-Path "$game\dxgi.dll")) { throw "setup did not install dxgi.dll into the game folder" }
           if (-not (Test-Path "$game\forgehand\forgehand.exe")) { throw "setup did not install the forgehand folder into the game folder" }
           Write-Host "setup installed dxgi.dll and the forgehand folder into the stand-in game folder"
+          # The shipped tree stays untouched by the smoke
+          # runs above: no setup record and no DLL inside the
+          # program folder that goes into the release zip.
+          if (Test-Path "dist\forgehand\forgehand.json") { throw "the smoke test wrote a setup record into the shipped program folder" }
+          if (Test-Path "dist\forgehand\dxgi.dll") { throw "a dxgi.dll landed inside the shipped program folder" }
 
       - name: Upload the standalone program
         # actions/upload-artifact v4, pinned the same way.
