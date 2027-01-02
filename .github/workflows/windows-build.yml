@@ -259,8 +259,16 @@ jobs:
           $config = Get-Content "$game\forgehand\forgehand.json" -Raw | ConvertFrom-Json
           $cleanup = Get-Content "$game\ForgeHandData\cleanup.json" -Raw | ConvertFrom-Json
           $dllHash = (Get-FileHash "$game\dxgi.dll" -Algorithm SHA256).Hash.ToLower()
-          if ($config.game_dir -ne $game) { throw "the install record names the wrong game folder" }
-          if ($config.program_dir -ne "$game\forgehand") { throw "the install record names the wrong program folder" }
+          # The record names folders in their canonical
+          # form, while $game here is spelled the way
+          # $env:TEMP spells it (with a short 8.3 user
+          # folder name), so both sides are resolved
+          # before comparing: a spelling difference is
+          # not a different folder.
+          $gameFull = (Resolve-Path $game).Path
+          $programFull = (Resolve-Path "$game\forgehand").Path
+          if ((Resolve-Path $config.game_dir).Path -ne $gameFull) { throw "the install record names the wrong game folder" }
+          if ((Resolve-Path $config.program_dir).Path -ne $programFull) { throw "the install record names the wrong program folder" }
           if ($config.dll_sha256 -ne $dllHash) { throw "the install record does not name the hash of the deployed dxgi.dll" }
           if ($cleanup.version -ne 2) { throw "the cleanup record is not version 2" }
           if ($cleanup.PSObject.Properties.Name -notcontains "forges") { throw "the cleanup record has no forges list" }
