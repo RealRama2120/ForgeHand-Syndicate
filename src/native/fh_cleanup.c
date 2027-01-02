@@ -1173,7 +1173,7 @@ static int fh_mark_stamp_epoch(const char *text, unsigned long *out)
 static int fh_mark_age_seconds(const fh_paths *paths,
                                unsigned long *out)
 {
-    unsigned long stamp;
+    unsigned long stamp = 0;
     unsigned long now = fh_os_now_epoch();
     char *text = fh_os_read_all(paths->mark_path, 256u, NULL);
     int have = 0;
