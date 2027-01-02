@@ -15,9 +15,18 @@ the launch trigger when no single forge was named:
   through forgeprobe, which reads headers, the index and the name
   table only; payload bytes are never loaded for routing.
 - A payload no forge holds is refused, with the reason written to
-  the log, and the rest still sync. A payload that matches more
-  than one place is refused as ambiguous. ForgeHand never guesses
-  which forge a payload belongs to.
+  the log, and the rest still sync. A payload whose entry lives
+  in more than one forge gets one more check before it is
+  refused: its resources are compared with each forge's own
+  stock copy of the entry (the vanilla backup when ForgeHand
+  holds one, the forge in the game folder otherwise). A
+  resource the payload carries unchanged from one forge's
+  copy, where another forge's copy of the same resource
+  differs, proves the payload was made from the first forge,
+  and it is routed there. Contents that settle nothing, or
+  that point at more than one forge, are refused like before.
+  ForgeHand never guesses which forge a payload belongs to:
+  only an outright content proof routes a shared entry.
 - Each forge is then brought in line by its own Handler, with its
   own backup and journal, exactly as a single-forge sync does.
   A forge that has a build in place but no payloads routed to it
@@ -39,13 +48,14 @@ import fnmatch
 import json
 from pathlib import Path
 
+from forgeprobe.container import ContainerError, DataContainer
 from forgeprobe.forge import Forge, ForgeError
 
 from .handler import (DEFAULT_FORGE, Handler, HandlerError, Refusal,
                       RestoreResult, RunLock, SyncResult,
-                      clear_cleanup_absence, default_data_dir,
-                      expand_sources, forge_key, parse_payload_name,
-                      sha256_file)
+                      backup_path_for, clear_cleanup_absence,
+                      default_data_dir, expand_sources, forge_key,
+                      parse_payload_name, sha256_file)
 
 _LIVE_STATES = ("applied", "applying", "restoring")
 
@@ -276,10 +286,12 @@ class MultiForgeSync:
     def _route(self, sources, index):
         """Split payloads into per-forge lists plus refusals.
 
-        A payload routes only when exactly one entry in exactly
-        one forge matches it. Zero matches means no forge holds
-        the entry; more than one means the payload does not say
-        which forge it belongs to. Both are refused, never guessed.
+        A payload routes when exactly one entry in exactly one
+        forge matches it, or when its entry lives in more than
+        one forge and the content check in _route_by_content
+        proves which forge it was made from. Zero matches means
+        no forge holds the entry. Anything else is refused,
+        never guessed.
         """
         routed = {}
         refused = []
@@ -309,13 +321,140 @@ class MultiForgeSync:
                 places = ", ".join(
                     f"{rel} entry {entry.number}"
                     for rel, entry in matches)
-                reason = (f"{wanted} matches more than one place "
-                          f"({places}), so there is no safe way to "
-                          "tell which forge it belongs to")
+                status, win_rel, win_count = \
+                    self._route_by_content(src, matches)
+                if status == "matched":
+                    win_entry = next(
+                        entry for rel, entry in matches
+                        if rel == win_rel)
+                    routed.setdefault(win_rel, []).append(src)
+                    self._log(
+                        f"matched {src.name} to {win_rel} by "
+                        f"content: {win_count} resource(s) in "
+                        f"the payload match that forge's copy "
+                        f"of entry {win_entry.number}, where "
+                        "another forge's copy of the entry "
+                        "differs; the payload is routed there")
+                    continue
+                if status == "mixed":
+                    reason = (
+                        f"{wanted} matches more than one place "
+                        f"({places}), and its contents match "
+                        "more than one of those forges, so there "
+                        "is no safe way to tell which forge it "
+                        "belongs to")
+                elif status == "unsettled":
+                    reason = (
+                        f"{wanted} matches more than one place "
+                        f"({places}), and comparing its contents "
+                        "with each forge's copy of the entry did "
+                        "not settle which forge it belongs to")
+                else:
+                    reason = (
+                        f"{wanted} matches more than one place "
+                        f"({places}), so there is no safe way to "
+                        "tell which forge it belongs to")
                 refused.append(Refusal(src.name, reason))
                 self._log(f"skipped {src.name}: {reason}; the "
                           "payload was not applied")
         return routed, refused
+
+    def _route_by_content(self, src, matches):
+        """Settle a payload whose entry lives in more than one
+        forge from the payload's own contents.
+
+        Returns (status, relpath, count). Status "matched"
+        means exactly one forge was proven, and relpath and
+        count (the number of its proving resources) are set.
+        "mixed" means the contents point at more than one
+        forge, "unsettled" means they settle nothing, and
+        "skipped" means the check does not apply (the matches
+        are not one entry each in at least two forges), so the
+        plain refusal stands.
+
+        A resource proves a forge when the payload carries it
+        with exactly that forge's stock bytes while another
+        candidate forge's stock holds different bytes for it:
+        the mod did not change that resource, so its bytes
+        could only have come from the forge whose copy they
+        match. A resource the stocks agree on, a resource the
+        mod changed, and a resource only one stock holds prove
+        nothing either way.
+        """
+        by_forge = {}
+        for rel, entry in matches:
+            by_forge.setdefault(rel, []).append(entry)
+        candidates = {}
+        for rel, entries in by_forge.items():
+            if len(entries) == 1:
+                candidates[rel] = entries[0]
+        if len(candidates) < 2:
+            return "skipped", None, 0
+        try:
+            payload = DataContainer.parse(src.read_bytes())
+        except (OSError, ContainerError):
+            return "unsettled", None, 0
+        payload_bodies = {}
+        for resource in payload.resources:
+            payload_bodies.setdefault(resource.file_id,
+                                      resource.body)
+        stocks = {}
+        for rel, entry in candidates.items():
+            stock = self._stock_container(rel, entry)
+            if stock is None:
+                continue
+            bodies = {}
+            for resource in stock.resources:
+                bodies.setdefault(resource.file_id, resource.body)
+            stocks[rel] = bodies
+        if len(stocks) < 2:
+            return "unsettled", None, 0
+        proving = {rel: 0 for rel in stocks}
+        for fid, body in payload_bodies.items():
+            holders = [rel for rel, bodies in stocks.items()
+                       if fid in bodies]
+            if len(holders) < 2:
+                continue
+            for rel in holders:
+                if stocks[rel][fid] == body and any(
+                        stocks[other][fid] != body
+                        for other in holders if other != rel):
+                    proving[rel] += 1
+        winners = [rel for rel, count in proving.items()
+                   if count > 0]
+        if len(winners) == 1:
+            rel = winners[0]
+            return "matched", rel, proving[rel]
+        if len(winners) > 1:
+            return "mixed", None, 0
+        return "unsettled", None, 0
+
+    def _stock_container(self, rel, entry):
+        """The stock resource container for one entry of one
+        forge, or None when it cannot be read.
+
+        The stock copy is the vanilla backup when ForgeHand
+        holds one for the forge. Before the first apply there
+        is no backup, and the forge in the game folder is then
+        the stock copy, because ForgeHand has never changed
+        it. A stock copy that cannot be opened, an entry that
+        is not in it under the same number and name, or an
+        entry that does not hold a resource container all
+        give None: a copy that cannot be read proves nothing.
+        """
+        backup = backup_path_for(self.data_dir, rel)
+        source = backup if backup.is_file() else self.game_dir / rel
+        try:
+            forge = Forge.open(source)
+            if entry.number >= len(forge.entries):
+                return None
+            stock_entry = forge.entries[entry.number]
+            if stock_entry.name != entry.name:
+                return None
+            return DataContainer.parse(
+                forge.extract_entry(stock_entry))
+        except (ForgeError, OSError, ContainerError):
+            return None
 
     def _journaled_forges(self) -> dict:
         """Forge identity -> (relpath, journal state), from the

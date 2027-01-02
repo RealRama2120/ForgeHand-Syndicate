@@ -188,11 +188,16 @@ collections of resources, which is what most Syndicate mods ship. A
 payload that replaces a whole entry outright, which is how some
 texture mods ship, cannot be merged: the sync for its forge
 fails, the game does not start, and the reason is written to
-the log. A payload whose entry lives in more than one forge,
-or in no forge at all, is refused and skipped, with the reason
-logged; the other payloads still apply and the game still
-launches. ForgeHand never guesses which forge a payload
-belongs to. Mods that ship a whole replacement `.forge` file are
+the log. A payload whose entry lives in no forge at all is
+refused and skipped, with the reason logged; the other payloads
+still apply and the game still launches. A payload whose entry
+lives in more than one forge is first compared, resource by
+resource, with each forge's own stock copy of the entry: if
+its contents match one forge's copy where the other copies
+differ, it goes to that forge. If the contents settle nothing,
+or point at more than one forge, it is refused the same way.
+ForgeHand never guesses which forge a payload belongs to.
+Mods that ship a whole replacement `.forge` file are
 not handled either. Install those the way their authors describe,
 and do not mix them with ForgeHand on the same forge.
 

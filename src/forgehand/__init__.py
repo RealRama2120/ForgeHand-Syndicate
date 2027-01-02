@@ -8,4 +8,4 @@ load-order merging, restore, and a plain language log.
 Syndicate only. One handler instance covers one forge file inside
 one game folder.
 """
-__version__ = "1.2.0"
+__version__ = "1.3.0"

@@ -973,7 +973,12 @@ class SameNumberSameNameRoutingTests(unittest.TestCase):
     """A payload whose entry number and entry name exist in
     two forges at once (entries 2234 and 2235 on a real
     install, in both dlc_12 and dlc_14) is refused, never
-    guessed, and both forges stay byte-untouched."""
+    guessed, and both forges stay byte-untouched. The
+    payloads used here settle nothing by content: the one
+    resource that differs between the two fixture stocks is
+    the one they change, so no unchanged resource can prove
+    a forge. Payloads whose contents do prove a forge are
+    covered by ContentRoutingTests."""
 
     REL_12 = "dlc_12/DataPC_12_dlc.forge"
 
@@ -1035,6 +1040,207 @@ class SameNumberSameNameRoutingTests(unittest.TestCase):
         self.assertIn(FORGE_REL, reason)
         self.assertEqual(self.file_12.read_bytes(), self.bytes_12)
         self.assertEqual(self.file_14.read_bytes(), self.bytes_14)
+
+
+def build_twin_fixture_forge(path: Path, first, second,
+                             unique=False):
+    """A forge whose entry 1 is ACVI_CHR_U_JacobFrye, in the
+    shape the content routing tests need: resources 111 and
+    222 differ between the dlc_12 and dlc_14 copies (the
+    caller passes each forge's own bytes for them) and
+    resource 333 is the same in both. With unique set, the
+    forge also holds an entry 2 no other forge has."""
+    cont = container_bytes([
+        make_resource(111, "First", first),
+        make_resource(222, "Second", second),
+        make_resource(333, "Third", b"third" * 20),
+    ])
+    entries = [
+        (16, "GlobalMetaFile", b"\x01\x02\x03\x04" * 8),
+        (68321707594, "ACVI_CHR_U_JacobFrye",
+         Forge.build_payload(cont)),
+        (17, "PrefetchingFileInfos", b"PREFETCH" * 100),
+    ]
+    if unique:
+        only = container_bytes([
+            make_resource(444, "OnlyHere", b"unique" * 20),
+        ])
+        entries.insert(2, (68321707777, "ACVI_Only_In_14",
+                           Forge.build_payload(only)))
+    write_forge_file(path, entries)
+
+
+def twin_payload(first, second, third=b"third" * 20):
+    """A copy of the twin fixture's shared entry, with the
+    given bytes in resources 111 and 222."""
+    return container_bytes([
+        make_resource(111, "First", first),
+        make_resource(222, "Second", second),
+        make_resource(333, "Third", third),
+    ])
+
+
+class ContentRoutingTests(unittest.TestCase):
+    """Content routing for a payload whose entry lives in two
+    forges: the payload is compared with each forge's own
+    stock copy of the entry, and only an outright proof
+    routes it. The two fixture forges hold the same entry
+    number and name at entry 1, with resources 111 and 222
+    differing between them and resource 333 the same."""
+
+    REL_12 = "dlc_12/DataPC_12_dlc.forge"
+    A_FIRST = b"alpha" * 20
+    A_SECOND = b"apple" * 20
+    B_FIRST = b"omega" * 20
+    B_SECOND = b"orbit" * 20
+    SHARED_NAME = "0001_-_ACVI_CHR_U_JacobFrye.data"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="forgehand-content-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.game = self.tmp / "game"
+        self.file_12 = self.game / self.REL_12
+        self.file_12.parent.mkdir(parents=True)
+        build_twin_fixture_forge(self.file_12, self.A_FIRST,
+                                 self.A_SECOND)
+        self.file_14 = self.game / FORGE_REL
+        self.file_14.parent.mkdir(parents=True)
+        build_twin_fixture_forge(self.file_14, self.B_FIRST,
+                                 self.B_SECOND, unique=True)
+        self.bytes_12 = self.file_12.read_bytes()
+        self.bytes_14 = self.file_14.read_bytes()
+        self.mods = self.tmp / "mods"
+        self.mods.mkdir()
+        self.data = self.tmp / "data"
+        self.syncer = MultiForgeSync(self.game, data_dir=self.data)
+
+    def write_mod(self, name, data):
+        p = self.mods / name
+        p.write_bytes(data)
+        return p
+
+    def log_text(self):
+        path = self.data / "forgehand.log"
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    def entry_container(self, forge_file, number):
+        fg = Forge.open(forge_file)
+        return DataContainer.parse(fg.extract_entry(fg.entries[number]))
+
+    def test_content_match_routes_to_dlc_12(self):
+        # resource 111 is carried with dlc_12's stock bytes,
+        # where dlc_14's copy differs: that proves the payload
+        # was made from dlc_12, and the change to 222 lands
+        # there
+        self.write_mod(self.SHARED_NAME,
+                       twin_payload(self.A_FIRST, b"CHANGED" * 20))
+        result = self.syncer.sync(self.mods)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.action, "applied")
+        self.assertEqual(result.refused, [])
+        cont = self.entry_container(self.file_12, 1)
+        self.assertIn(b"CHANGED", cont.get(222).body)
+        self.assertEqual(self.file_14.read_bytes(), self.bytes_14)
+        log = self.log_text()
+        self.assertIn("by content", log)
+        self.assertIn(self.REL_12, log)
+
+    def test_content_match_routes_to_dlc_14(self):
+        self.write_mod(self.SHARED_NAME,
+                       twin_payload(b"CHANGED" * 20, self.B_SECOND))
+        result = self.syncer.sync(self.mods)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.action, "applied")
+        self.assertEqual(result.refused, [])
+        cont = self.entry_container(self.file_14, 1)
+        self.assertIn(b"CHANGED", cont.get(111).body)
+        self.assertEqual(self.file_12.read_bytes(), self.bytes_12)
+        self.assertIn("by content", self.log_text())
+
+    def test_mixed_content_is_refused(self):
+        # resource 111 matches dlc_12's stock and resource 222
+        # matches dlc_14's: the contents point at both forges,
+        # so the payload is refused like before
+        self.write_mod(self.SHARED_NAME,
+                       twin_payload(self.A_FIRST, self.B_SECOND))
+        result = self.syncer.sync(self.mods)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.action, "none")
+        self.assertEqual([r.name for r in result.refused],
+                         [self.SHARED_NAME])
+        self.assertIn("contents match more than one",
+                      result.refused[0].reason)
+        self.assertEqual(self.file_12.read_bytes(), self.bytes_12)
+        self.assertEqual(self.file_14.read_bytes(), self.bytes_14)
+
+    def test_content_that_settles_nothing_is_refused(self):
+        # both resources that differ between the stocks are
+        # changed by the payload, so no unchanged resource can
+        # prove a forge
+        self.write_mod(self.SHARED_NAME,
+                       twin_payload(b"NEWONE" * 20, b"NEWTWO" * 20))
+        result = self.syncer.sync(self.mods)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.action, "none")
+        self.assertEqual([r.name for r in result.refused],
+                         [self.SHARED_NAME])
+        self.assertIn("did not settle", result.refused[0].reason)
+        self.assertEqual(self.file_12.read_bytes(), self.bytes_12)
+        self.assertEqual(self.file_14.read_bytes(), self.bytes_14)
+
+    def test_identical_stocks_cannot_be_settled_by_content(self):
+        # when the two forges' copies of the entry are byte for
+        # byte the same, no resource can ever differ, so even a
+        # payload made from one of them proves nothing
+        build_twin_fixture_forge(self.file_14, self.A_FIRST,
+                                 self.A_SECOND, unique=True)
+        self.bytes_14 = self.file_14.read_bytes()
+        self.write_mod(self.SHARED_NAME,
+                       twin_payload(self.A_FIRST, b"CHANGED" * 20))
+        result = self.syncer.sync(self.mods)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual([r.name for r in result.refused],
+                         [self.SHARED_NAME])
+        self.assertIn("did not settle", result.refused[0].reason)
+        self.assertEqual(self.file_12.read_bytes(), self.bytes_12)
+        self.assertEqual(self.file_14.read_bytes(), self.bytes_14)
+
+    def test_later_sync_compares_against_the_backup(self):
+        # the first payload is proven for dlc_12 by resource
+        # 222 and changes resource 111, so the game folder copy
+        # of the entry no longer holds the stock bytes for 111;
+        # the second payload keeps 111 at the stock bytes, and
+        # it can only be proven against the backup, not against
+        # the built forge in the game folder
+        self.write_mod(self.SHARED_NAME,
+                       twin_payload(b"CHANGED" * 20, self.A_SECOND))
+        first = self.syncer.sync(self.mods)
+        self.assertTrue(first.ok, first.message)
+        self.assertEqual(first.action, "applied")
+        self.assertEqual(first.refused, [])
+        self.write_mod(self.SHARED_NAME,
+                       twin_payload(self.A_FIRST, b"ALTERED" * 20))
+        second = self.syncer.sync(self.mods)
+        self.assertTrue(second.ok, second.message)
+        self.assertEqual(second.refused, [])
+        cont = self.entry_container(self.file_12, 1)
+        self.assertIn(b"alpha", cont.get(111).body)
+        self.assertIn(b"ALTERED", cont.get(222).body)
+        self.assertEqual(self.file_14.read_bytes(), self.bytes_14)
+
+    def test_entry_in_one_forge_only_routes_as_before(self):
+        payload = container_bytes([
+            make_resource(444, "OnlyHere", b"CHANGED" * 20),
+        ])
+        self.write_mod("0002_-_ACVI_Only_In_14.data", payload)
+        result = self.syncer.sync(self.mods)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.action, "applied")
+        self.assertEqual(result.refused, [])
+        cont = self.entry_container(self.file_14, 2)
+        self.assertIn(b"CHANGED", cont.get(444).body)
+        self.assertEqual(self.file_12.read_bytes(), self.bytes_12)
+        self.assertNotIn("by content", self.log_text())
 
 
 def build_extra_fixture_forge(path: Path):

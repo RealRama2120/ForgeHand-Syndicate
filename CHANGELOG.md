@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0
+
+Payload routing by content. No change to how mods are built or merged, and no change to setup, uninstall, or removal.
+
+### A payload whose entry lives in two forges
+
+- Some entries live in more than one forge under the same number and name. On a full Syndicate install, entries 2234 and 2235 sit in both the dlc_12 and dlc_14 forges. A payload for such an entry used to be refused outright, because its file name does not say which forge it belongs to. ForgeHand now compares the payload's resources with each forge's own stock copy of the entry before refusing. A resource the payload carries unchanged from one forge's copy, where another forge's copy of that resource differs, proves the payload was made from the first forge, and it is routed there. The match and the proving resource count are written to the log.
+- The refusal stays as the fallback. Contents that settle nothing (the forges' copies agree everywhere the payload carries, or every resource that differs between the copies was changed by the mod itself) and contents that point at more than one forge are refused and skipped, with the reason logged. ForgeHand still never guesses which forge a payload belongs to.
+- Whether a given payload resolves depends on how much the forges' own copies of its entry differ, which only the copies on the install in front of it can say. The check runs on every sync, against that install.
+
 ## 1.2.0
 
 Setup, uninstall, and removal changes. No change to how mods are built or merged.
