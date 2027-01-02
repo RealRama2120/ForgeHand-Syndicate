@@ -71,20 +71,81 @@ jobs:
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (-not (Test-Path $vswhere)) { throw "vswhere was not found on this runner" }
-          $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $installLines = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0) { throw "vswhere failed" }
+          $install = @($installLines)[0]
           if (-not $install) { throw "Visual Studio with the C++ tools was not found on this runner" }
           Import-Module (Join-Path $install "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
           Enter-VsDevShell -VsInstallPath $install -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
-          # Every C source for the DLL, minus the host test
-          # harness file (fh_os_posix.c is POSIX only and
-          # refuses to compile into anything but the harness).
-          $sources = Get-ChildItem src/native/*.c | Where-Object { $_.Name -notmatch "test" -and $_.Name -notmatch "posix" } | ForEach-Object { $_.FullName }
-          if (-not $sources) { throw "no DLL sources were found under src/native" }
-          $def = (Get-ChildItem src/native/*.def | Select-Object -First 1).FullName
-          if (-not $def) { throw "no .def file was found under src/native" }
+          # The DLL sources are named one by one. A name
+          # filter would silently drop a future source whose
+          # name happened to contain the filtered word, and
+          # would silently pick up a future source that does
+          # not belong in the DLL. The host test harness file
+          # (fh_os_posix.c is POSIX only and refuses to
+          # compile into anything but the harness) is simply
+          # not on the list.
+          $sourceNames = @("dxgi_proxy.c", "fh_cleanup.c", "fh_os_win.c", "fh_path.c", "fh_sha256.c")
+          $sources = @()
+          foreach ($name in $sourceNames) {
+            $path = Join-Path "src/native" $name
+            if (-not (Test-Path $path)) { throw "the DLL source $name was not found under src/native" }
+            $sources += (Resolve-Path $path).Path
+          }
+          $defPath = Join-Path "src/native" "dxgi.def"
+          if (-not (Test-Path $defPath)) { throw "src/native/dxgi.def was not found" }
+          $def = (Resolve-Path $defPath).Path
           cl /nologo /LD /O2 /W4 /WX /Fe:dxgi.dll $sources /link /DEF:$def user32.lib
           if ($LASTEXITCODE -ne 0) { throw "the dxgi.dll build failed" }
           Get-Item dxgi.dll
+
+      - name: Verify the built dxgi.dll
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere was not found on this runner" }
+          $installLines = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0) { throw "vswhere failed" }
+          $install = @($installLines)[0]
+          if (-not $install) { throw "Visual Studio with the C++ tools was not found on this runner" }
+          Import-Module (Join-Path $install "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $install -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+          # The game is 64 bit, so the DLL must be x64. The
+          # build only proves cl ran; this step proves what
+          # it produced before anything else uses the file.
+          $headers = & dumpbin /nologo /headers dxgi.dll
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin could not read the built dxgi.dll" }
+          if (($headers -join "`n") -notmatch "8664 machine \(x64\)") { throw "the built dxgi.dll is not an x64 DLL" }
+          Write-Host "dxgi.dll machine type is x64"
+          # The export names in the DLL must match the names
+          # in src/native/dxgi.def exactly: no missing proxy
+          # entry points and no extras.
+          $defNames = @()
+          $inExports = $false
+          foreach ($line in Get-Content src/native/dxgi.def) {
+            $trimmed = $line.Trim()
+            if ($trimmed -eq "EXPORTS") { $inExports = $true; continue }
+            if (-not $inExports) { continue }
+            if ($trimmed -eq "" -or $trimmed.StartsWith(";")) { continue }
+            $defNames += ($trimmed -split "\s+")[0]
+          }
+          if (-not $defNames) { throw "no export names were read from src/native/dxgi.def" }
+          $exportLines = & dumpbin /nologo /exports dxgi.dll
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin could not read the exports of the built dxgi.dll" }
+          $dllNames = @()
+          foreach ($line in $exportLines) {
+            if ($line -match "^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)") { $dllNames += $Matches[1] }
+          }
+          if (-not $dllNames) { throw "no export names were read from the built dxgi.dll" }
+          $diff = Compare-Object ($defNames | Sort-Object) ($dllNames | Sort-Object) -CaseSensitive
+          if ($diff) { throw "the dxgi.dll exports do not match src/native/dxgi.def: $(($diff | ForEach-Object { $_.InputObject }) -join ', ')" }
+          Write-Host "dxgi.dll exports match src/native/dxgi.def ($($defNames.Count) names)"
+          # The handler and the install checks trust the DLL
+          # only when it carries the ForgeHand marker bytes.
+          $bytes = [System.IO.File]::ReadAllBytes("$PWD\dxgi.dll")
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $text.Contains("ForgeHand/dxgi-proxy")) { throw "the built dxgi.dll does not carry the ForgeHand marker" }
+          Write-Host "dxgi.dll carries the ForgeHand marker"
 
       - name: Run the test suite on Windows
         shell: pwsh
@@ -92,10 +153,13 @@ jobs:
           $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
           $env:FORGE_LZO999 = "$PWD/lzo999.exe"
           python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { throw "the test suite failed" }
 
       - name: Install the freezer
         shell: pwsh
-        run: python -m pip install pyinstaller==6.22.3
+        run: |
+          python -m pip install pyinstaller==6.22.3
+          if ($LASTEXITCODE -ne 0) { throw "the freezer install failed" }
 
       - name: Freeze the standalone program
         shell: pwsh
@@ -104,43 +168,132 @@ jobs:
           $dll = Get-Item "$PWD/liblzo2-2.dll"
           Write-Host "bundling $($dll.FullName)"
           python -m PyInstaller --noconfirm --onedir --name forgehand --paths src --manifest tools/forgehand.manifest --add-binary "lzo999.exe;." --add-binary "$($dll.FullName);." tools/freeze_entry.py
+          if ($LASTEXITCODE -ne 0) { throw "the freeze failed" }
 
       - name: Smoke test the frozen program
         shell: pwsh
         run: |
           dist\forgehand\forgehand.exe --help
-          New-Item -ItemType Directory -Force -Path "$env:TEMP\fh-smoke" | Out-Null
-          dist\forgehand\forgehand.exe --game "$env:TEMP\fh-smoke" status
-          # The DLL install, end to end: dxgi.dll sits next to
-          # the forgehand folder in the package, as it does in
-          # the release zip, and setup against a stand-in game
-          # folder must land both the DLL and the forgehand
-          # folder in the game folder. The setup run happens
-          # from a copy of the program folder, never from the
-          # shipped one: setup writes its record next to the
-          # program it runs from, and a record written here
-          # would ship in the zip and tell every download the
-          # program is already set up for this temp folder.
-          # The copy sits in the workspace, not in a temp
-          # folder, because setup refuses to run from a temp
-          # folder (the run-from-zip guard). The dxgi.dll the
-          # build step made is already next to it, in the
-          # workspace root, where the package layout expects
-          # it: one level up from the program folder.
-          $smoke = "$PWD\fh-smoke-dist"
-          Copy-Item -Recurse dist\forgehand $smoke
+          if ($LASTEXITCODE -ne 0) { throw "the frozen program did not answer --help" }
+          # The install a stranger does, end to end. The
+          # package holds dxgi.dll next to the forgehand
+          # folder, as in the release zip. The stranger puts
+          # both into the game folder and launches the game;
+          # the DLL then runs the sync from the deployed
+          # program. This step copies the files into a
+          # stand-in game folder and runs that same sync.
+          # Nothing here runs any install command, and the
+          # sync runs only from the deployed copy, never from
+          # the shipped folder: a record written into the
+          # shipped folder would go out in the zip and tell
+          # every download the program is already installed
+          # for this temp folder.
           $game = "$env:TEMP\fh-smoke-game"
+          if (Test-Path $game) { Remove-Item -Recurse -Force $game }
           New-Item -ItemType Directory -Force -Path "$game\dlc_14" | Out-Null
           New-Item -ItemType File -Force -Path "$game\ACS.exe" | Out-Null
-          New-Item -ItemType File -Force -Path "$game\dlc_14\DataPC_14_dlc.forge" | Out-Null
-          & "$smoke\forgehand.exe" --game "$game" setup
-          if (-not (Test-Path "$game\dxgi.dll")) { throw "setup did not install dxgi.dll into the game folder" }
-          if (-not (Test-Path "$game\forgehand\forgehand.exe")) { throw "setup did not install the forgehand folder into the game folder" }
-          Write-Host "setup installed dxgi.dll and the forgehand folder into the stand-in game folder"
-          # The shipped tree stays untouched by the smoke
-          # runs above: no setup record and no DLL inside the
-          # program folder that goes into the release zip.
-          if (Test-Path "dist\forgehand\forgehand.json") { throw "the smoke test wrote a setup record into the shipped program folder" }
+          # The forge must be a real one. An empty file has
+          # no scimitar magic and the sync would fail for the
+          # wrong reason, so the forge is written by the
+          # repo's own test helper, the same recipe the local
+          # rehearsal used (tests/test_forgehand.py,
+          # build_fixture_forge, on top of write_forge_file).
+          $env:FH_SMOKE_FORGE = "$game\dlc_14\DataPC_14_dlc.forge"
+          @'
+          import importlib.util, os, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location(
+              "tfh", str(Path("tests") / "test_forgehand.py"))
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          mod.build_fixture_forge(Path(os.environ["FH_SMOKE_FORGE"]))
+          print("stand-in forge written:", os.environ["FH_SMOKE_FORGE"])
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "the stand-in forge could not be written" }
+          $forgeHashBefore = (Get-FileHash "$game\dlc_14\DataPC_14_dlc.forge" -Algorithm SHA256).Hash
+          # The shipped tree guard, before the runs: no
+          # install record and no DLL inside the program
+          # folder that goes into the release zip, and the
+          # built DLL sitting next to it, where the package
+          # layout puts it.
+          if (Test-Path "dist\forgehand\forgehand.json") { throw "the shipped program folder already holds an install record" }
+          if (Test-Path "dist\forgehand\dxgi.dll") { throw "a dxgi.dll is already inside the shipped program folder" }
+          if (-not (Test-Path "dxgi.dll")) { throw "the built dxgi.dll is not next to the shipped program folder" }
+          # Deploy by copying only, the way a user or a mod
+          # manager deploy does it. The built DLL in the
+          # workspace is hashed before the copy, so the
+          # deployed copy and the records written from it
+          # can be tied back to the DLL the verify step
+          # checked, not just to each other.
+          $builtDllHash = (Get-FileHash dxgi.dll -Algorithm SHA256).Hash.ToLower()
+          Copy-Item -Recurse dist\forgehand "$game\forgehand"
+          Copy-Item dxgi.dll "$game\dxgi.dll"
+          if ((Get-FileHash "$game\dxgi.dll" -Algorithm SHA256).Hash.ToLower() -ne $builtDllHash) { throw "the deployed dxgi.dll does not match the built dxgi.dll" }
+          if (-not (Test-Path "$game\dxgi.dll")) { throw "the deploy did not put dxgi.dll into the game folder" }
+          if (-not (Test-Path "$game\forgehand\forgehand.exe")) { throw "the deploy did not put the forgehand folder into the game folder" }
+          if (Test-Path "$game\forgehand\forgehand.json") { throw "the deployed program folder starts with an install record it should not have" }
+          if (Test-Path "$game\ForgeHandData") { throw "the stand-in game folder already has a ForgeHandData folder" }
+          # The first sync, invoked the way the DLL invokes
+          # it: the deployed program, the game folder named
+          # with --game, the sync command, and the game
+          # folder as the working folder. A native command's
+          # nonzero exit does not fail a pwsh step on its
+          # own, so the exit code is checked by hand.
+          Push-Location $game
+          & "$game\forgehand\forgehand.exe" --game "$game" sync
+          $firstExit = $LASTEXITCODE
+          Pop-Location
+          if ($firstExit -ne 0) { throw "the first sync from the deployed program failed with exit code $firstExit" }
+          Write-Host "first sync from the deployed program finished"
+          # What the first sync must leave behind: the
+          # install record next to the deployed program, the
+          # data folder with its Mods folder, and the cleanup
+          # record the DLL reads. No Backups folder is
+          # checked: backups live in ForgeHandData\backup and
+          # are written only when a sync applies a mod, and
+          # this Mods folder is empty (audit log WF-003).
+          if (-not (Test-Path "$game\forgehand\forgehand.json")) { throw "the first sync wrote no install record into the deployed program folder" }
+          if (-not (Test-Path "$game\ForgeHandData")) { throw "the first sync created no ForgeHandData folder" }
+          if (-not (Test-Path "$game\ForgeHandData\Mods")) { throw "the first sync created no Mods folder inside ForgeHandData" }
+          if (-not (Test-Path "$game\ForgeHandData\cleanup.json")) { throw "the first sync wrote no cleanup record into ForgeHandData" }
+          $config = Get-Content "$game\forgehand\forgehand.json" -Raw | ConvertFrom-Json
+          $cleanup = Get-Content "$game\ForgeHandData\cleanup.json" -Raw | ConvertFrom-Json
+          $dllHash = (Get-FileHash "$game\dxgi.dll" -Algorithm SHA256).Hash.ToLower()
+          if ($config.game_dir -ne $game) { throw "the install record names the wrong game folder" }
+          if ($config.program_dir -ne "$game\forgehand") { throw "the install record names the wrong program folder" }
+          if ($config.dll_sha256 -ne $dllHash) { throw "the install record does not name the hash of the deployed dxgi.dll" }
+          if ($cleanup.version -ne 2) { throw "the cleanup record is not version 2" }
+          if ($cleanup.PSObject.Properties.Name -notcontains "forges") { throw "the cleanup record has no forges list" }
+          if ($cleanup.dll_sha256 -ne $dllHash) { throw "the cleanup record does not name the hash of the deployed dxgi.dll" }
+          Write-Host "install record and cleanup record check out"
+          # The second sync is a clean no-op: exit code 0
+          # again, checked the same way, and the forge bytes
+          # unchanged. The records and the data folder are
+          # snapshotted first, because a healthy record on
+          # a no-op sync is left untouched by the handler
+          # (it heals only a missing or damaged record), so
+          # any change to them means the second sync was
+          # not a no-op at all.
+          $configHashBefore = (Get-FileHash "$game\forgehand\forgehand.json" -Algorithm SHA256).Hash
+          $cleanupHashBefore = (Get-FileHash "$game\ForgeHandData\cleanup.json" -Algorithm SHA256).Hash
+          $dataFilesBefore = @(Get-ChildItem -Recurse -File "$game\ForgeHandData" | ForEach-Object { $_.FullName.Substring($game.Length) } | Sort-Object)
+          Push-Location $game
+          & "$game\forgehand\forgehand.exe" --game "$game" sync
+          $secondExit = $LASTEXITCODE
+          Pop-Location
+          if ($secondExit -ne 0) { throw "the second sync from the deployed program failed with exit code $secondExit" }
+          $forgeHashAfter = (Get-FileHash "$game\dlc_14\DataPC_14_dlc.forge" -Algorithm SHA256).Hash
+          if ($forgeHashAfter -ne $forgeHashBefore) { throw "the syncs changed the stand-in forge, which an empty Mods folder must not do" }
+          if ((Get-FileHash "$game\forgehand\forgehand.json" -Algorithm SHA256).Hash -ne $configHashBefore) { throw "the second sync changed the install record, so it was not a clean no-op" }
+          if ((Get-FileHash "$game\ForgeHandData\cleanup.json" -Algorithm SHA256).Hash -ne $cleanupHashBefore) { throw "the second sync changed the cleanup record, so it was not a clean no-op" }
+          $dataFilesAfter = @(Get-ChildItem -Recurse -File "$game\ForgeHandData" | ForEach-Object { $_.FullName.Substring($game.Length) } | Sort-Object)
+          $dataDiff = Compare-Object $dataFilesBefore $dataFilesAfter -CaseSensitive
+          if ($dataDiff) { throw "the second sync changed the ForgeHandData file list, so it was not a clean no-op: $(($dataDiff | ForEach-Object { $_.InputObject }) -join ', ')" }
+          Write-Host "second sync was a clean no-op and the forge is unchanged"
+          # The shipped tree guard, after the runs: the
+          # shipped program folder still holds no install
+          # record and no DLL.
+          if (Test-Path "dist\forgehand\forgehand.json") { throw "the smoke test wrote an install record into the shipped program folder" }
           if (Test-Path "dist\forgehand\dxgi.dll") { throw "a dxgi.dll landed inside the shipped program folder" }
 
       - name: Upload the standalone program
@@ -159,7 +312,20 @@ jobs:
       - name: Pack the standalone program for release
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
-        run: Compress-Archive -Path dist/forgehand, dxgi.dll -DestinationPath forgehand-windows.zip
+        run: |
+          Compress-Archive -Path dist/forgehand, dxgi.dll -DestinationPath forgehand-windows.zip
+          # The zip is the one artifact a user downloads,
+          # so it is opened and its layout checked here:
+          # dxgi.dll at the root, the program inside the
+          # forgehand folder, and no install record inside
+          # that folder.
+          $zipCheck = "$env:TEMP\fh-zip-check"
+          if (Test-Path $zipCheck) { Remove-Item -Recurse -Force $zipCheck }
+          Expand-Archive forgehand-windows.zip -DestinationPath $zipCheck
+          if (-not (Test-Path "$zipCheck\dxgi.dll")) { throw "the release zip does not hold dxgi.dll at its root" }
+          if (-not (Test-Path "$zipCheck\forgehand\forgehand.exe")) { throw "the release zip does not hold forgehand\forgehand.exe inside the forgehand folder" }
+          if (Test-Path "$zipCheck\forgehand\forgehand.json") { throw "the release zip holds an install record inside the forgehand folder" }
+          Write-Host "release zip layout checks out"
 
       - name: Upload the release zip for the publish job
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
@@ -189,12 +355,17 @@ jobs:
         run: |
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
           $repo = "RealRama2120/ForgeHand-Syndicate"
+          $old = $null
           try {
             $old = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$repo/releases/tags/test-build"
+          } catch {
+            if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
+          }
+          if ($old) {
             Invoke-RestMethod -Method Delete -Headers $headers -Uri "https://api.github.com/repos/$repo/releases/$($old.id)"
             Invoke-RestMethod -Method Delete -Headers $headers -Uri "https://api.github.com/repos/$repo/git/refs/tags/test-build"
-          } catch { }
-          $body = @{ tag_name = "test-build"; name = "ForgeHand for Syndicate: test build"; body = "Standalone Windows build of ForgeHand for Assassin's Creed Syndicate, produced by the Windows build workflow. Download forgehand-windows.zip and unzip it. Then open a command prompt in the unzipped forgehand folder and run the setup command from the README install steps: forgehand.exe --game `"C:\Path\To\Assassin's Creed Syndicate`" setup, with your own game folder path in place of the example. Running forgehand.exe on its own runs the setup flow: it looks for the game folder and asks before using it. Test build; expect rough edges."; prerelease = $true } | ConvertTo-Json
+          }
+          $body = @{ tag_name = "test-build"; name = "ForgeHand for Syndicate: test build"; body = "Standalone Windows build of ForgeHand for Assassin's Creed Syndicate, produced by the Windows build workflow. Download forgehand-windows.zip and unzip it. Put dxgi.dll and the forgehand folder into your Assassin's Creed Syndicate game folder, next to ACS.exe. Then launch the game any way you like: ForgeHand readies itself and syncs your mods on the first launch. Test build; expect rough edges."; prerelease = $true } | ConvertTo-Json
           $rel = Invoke-RestMethod -Method Post -Headers $headers -Uri "https://api.github.com/repos/$repo/releases" -Body $body -ContentType "application/json"
           $upload = $rel.upload_url -replace "{\?name,label}", "?name=forgehand-windows.zip"
           Invoke-RestMethod -Method Post -Headers $headers -Uri $upload -InFile forgehand-windows.zip -ContentType "application/zip"
@@ -210,11 +381,16 @@ jobs:
           $repo = "RealRama2120/ForgeHand-Syndicate"
           $tag = $env:GITHUB_REF_NAME
           $version = $tag -replace "^v", ""
+          $old = $null
           try {
             $old = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$repo/releases/tags/$tag"
+          } catch {
+            if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
+          }
+          if ($old) {
             Invoke-RestMethod -Method Delete -Headers $headers -Uri "https://api.github.com/repos/$repo/releases/$($old.id)"
-          } catch { }
-          $body = @{ tag_name = $tag; name = "ForgeHand for Syndicate $tag"; body = "ForgeHand for Assassin's Creed Syndicate, version $version. Stable release. Download forgehand-windows.zip and unzip it; no Python needed. Then open a command prompt in the unzipped forgehand folder and run the setup command from the README install steps: forgehand.exe --game `"C:\Path\To\Assassin's Creed Syndicate`" setup, with your own game folder path in place of the example. Running forgehand.exe on its own runs the setup flow: it looks for the game folder and asks before using it. See the README for the full install steps."; prerelease = $false } | ConvertTo-Json
+          }
+          $body = @{ tag_name = $tag; name = "ForgeHand for Syndicate $tag"; body = "ForgeHand for Assassin's Creed Syndicate, version $version. Stable release. Download forgehand-windows.zip and unzip it; no Python needed. Put dxgi.dll and the forgehand folder into your Assassin's Creed Syndicate game folder, next to ACS.exe. Then launch the game any way you like: ForgeHand readies itself and syncs your mods on the first launch. See the README for more."; prerelease = $false } | ConvertTo-Json
           $rel = Invoke-RestMethod -Method Post -Headers $headers -Uri "https://api.github.com/repos/$repo/releases" -Body $body -ContentType "application/json"
           $upload = $rel.upload_url -replace "{\?name,label}", "?name=forgehand-windows.zip"
           Invoke-RestMethod -Method Post -Headers $headers -Uri $upload -InFile forgehand-windows.zip -ContentType "application/zip"
