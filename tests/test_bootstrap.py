@@ -324,12 +324,15 @@ class AlternateSpellingTests(BootstrapCase):
         rc, out = self.run_cli_captured(
             ["--game", str(alias), "sync"], deployed)
         self.assertEqual(rc, 0, out)
-        # the record was written, naming the game folder in
-        # its canonical form, and the payload was applied
+        # the record was written and the payload was
+        # applied. The recorded game folder keeps the
+        # spelling the caller used; what matters is that
+        # it names this folder, which the canonical
+        # comparison proves.
         config = firstrun.read_config(deployed)
         self.assertIsNotNone(config)
-        self.assertEqual(config["game_dir"],
-                         str(game.resolve()))
+        self.assertTrue(firstrun._same_recorded_path(
+            config["game_dir"], str(game)))
         self.assertNotEqual((game / FORGE_REL).read_bytes(),
                             vanilla)
 

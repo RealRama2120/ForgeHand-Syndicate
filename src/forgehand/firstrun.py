@@ -1301,12 +1301,10 @@ def bootstrap_install(game_dir, forge_relpath=DEFAULT_FORGE,
     placed there by hand or by a Vortex deploy, and this
     only writes the record for them. Refusals come back as
     a SetupResult that is not ok, with a plain words
-    message. The game folder is recorded in its canonical
-    form, so the record names the same folder no matter
-    what spelling the caller used for it."""
+    message."""
     try:
         return _bootstrap_install(
-            Path(game_dir).resolve(), forge_relpath,
+            Path(game_dir), forge_relpath,
             Path(data_dir) if data_dir else None,
             Path(base_dir) if base_dir else program_dir(),
             Path(desktop) if desktop else None)
