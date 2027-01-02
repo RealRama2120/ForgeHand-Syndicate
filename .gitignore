@@ -1,0 +1,16 @@
+# Game data never belongs in this repo.
+samples/
+*.forge
+
+# Handler runtime state
+ForgeHand/
+forgehand.log
+journal.json
+
+# Python
+__pycache__/
+*.pyc
+
+# Test scratch output
+test_forge_*/
+tests_test_*/
