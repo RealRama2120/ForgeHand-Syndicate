@@ -12,11 +12,13 @@ project does not copy that approach.
 
 ## What the handler does
 
-- Runs at game launch, and only then. A one time setup
-  installs the ForgeHand program folder and a small proxy
-  file, dxgi.dll, into the game folder; at each launch the
-  game's own loading of that file runs the mod sync first,
-  and the game starts only when the sync succeeds. The sync
+- Runs at game launch, and only then. Install is putting
+  the ForgeHand program folder and a small proxy file,
+  dxgi.dll, into the game folder, by hand or by a Vortex
+  deploy. There is no setup step: the handler readies
+  itself on the first launch. At each launch the game's
+  own loading of that file runs the mod sync first, and
+  the game starts only when the sync succeeds. The sync
   checks the mods folder and rebuilds or restores only if
   the mod set changed since the last launch. If the
   ForgeHand program has been deleted, the same file removes
@@ -62,7 +64,7 @@ project does not copy that approach.
 - `src/forgeprobe/` - the `.forge` container reader and writer,
   and the `.data` resource layer.
 - `src/forgehand/` - the handler: apply, restore, status,
-  launch, the first run setup, the journal, and the
+  launch, the first launch bootstrap, the journal, and the
   mods-folder watcher.
 - `tools/` - the LZO1X-999 compressor helper source and its
   Windows build script.

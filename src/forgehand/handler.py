@@ -71,7 +71,7 @@ CLEANUP_RECORD_VERSION = 2
 # cannot collide with the program folder in any case.
 DATA_DIR_NAME = "ForgeHandData"
 LEGACY_DATA_DIR_NAME = "ForgeHand"
-# The setup config file's name, written by firstrun next
+# The install config file's name, written by firstrun next
 # to the program (firstrun.CONFIG_NAME). It is repeated
 # here because firstrun imports this module, not the other
 # way around; a test pins the two names together.
@@ -178,7 +178,7 @@ def clear_readonly(path) -> None:
 
     A read-only file cannot be unlinked or replaced on
     Windows, so one read-only shortcut or forge would abort
-    a setup or a swap halfway through. ForgeHand clears the
+    an install or a swap halfway through. ForgeHand clears the
     flag on a file it owns or recorded before it unlinks or
     replaces that file. A failure here is not raised: the
     operation that follows reports its own error.
@@ -393,10 +393,10 @@ class RunLock:
             # after this one went stale; it belongs to that
             # run, not to this one.
             return
-        try:
-            self.path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        # The same clearing path the takeover uses: a
+        # read-only lock file cannot be unlinked on Windows,
+        # so the flag comes off first.
+        self._remove_lock_file()
 
 
 def expand_sources(paths) -> list:
@@ -477,8 +477,8 @@ def read_cleanup_record(data_dir):
     files): per forge it says where the game file and the
     vanilla backup are, and which hash each restored forge
     must match. It lives in the data folder precisely so it
-    survives the program folder being deleted. Setup writes
-    the install fields (see firstrun); the handler keeps the
+    survives the program folder being deleted. The bootstrap
+    writes the install fields (see firstrun); the handler keeps the
     forge list in step with the journals. A record that
     cannot be read counts as no record: the forge list is
     rebuilt from the journals on the next handler run.
@@ -504,7 +504,7 @@ def cleanup_record_damage(data_dir):
     readable. A record that exists but does not parse is
     damage worth a log line: read_cleanup_record treats it as
     no record, which would otherwise quietly drop the
-    install fields setup wrote into it.
+    install fields the install record holds.
     """
     path = Path(data_dir) / CLEANUP_NAME
     if not path.exists():
@@ -539,6 +539,32 @@ def _fsync(path) -> None:
         pass
     finally:
         os.close(fd)
+
+
+REPLACE_RETRY_DELAYS = (0.25, 0.5, 0.5, 0.75)
+
+
+def _replace_with_retry(tmp, path) -> None:
+    """os.replace with a short retry for a briefly held file.
+
+    On Windows, replacing a file another process holds open
+    for a moment (a scanner, or the store client verifying
+    the game) raises PermissionError, where the same replace
+    a moment later succeeds. The record writers use this so a
+    brief hold does not fail a whole run; the delays add up
+    to about two seconds, and a PermissionError that outlasts
+    them surfaces unchanged.
+    """
+    last_error = None
+    for attempt in range(len(REPLACE_RETRY_DELAYS) + 1):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as e:
+            last_error = e
+            if attempt < len(REPLACE_RETRY_DELAYS):
+                time.sleep(REPLACE_RETRY_DELAYS[attempt])
+    raise last_error
 
 
 def write_cleanup_record(data_dir, record) -> None:
@@ -578,7 +604,7 @@ def write_cleanup_record(data_dir, record) -> None:
     # backup and swap writers do.
     if path.exists():
         clear_readonly(path)
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
     _fsync(data_dir)
 
 
@@ -591,14 +617,20 @@ def default_data_dir(game_dir) -> Path:
     by renaming it, so an existing install keeps its backups,
     journals and cleanup record. The rename is skipped when
     the old folder holds the deployed program itself (a
-    forgehand.exe file) or a setup record (a forgehand.json
+    forgehand.exe file) or an install record (a forgehand.json
     file), which is the collision the rename exists to
     escape: the program folder is named "forgehand", and on
     a case-insensitive filesystem (Windows) that is the
     same folder as "ForgeHand", so the installed program
     folder itself can be what this check finds. In that
     case the new folder is used and the program folder is
-    left exactly as it is. If the rename cannot be done,
+    left exactly as it is. One exception: when that merged
+    folder holds handler state as well as the program (the
+    1.x data and the 2.0.0 program landed in the same folder
+    on Windows), the state is moved into the new folder
+    first, so the journals, backups, Mods contents and
+    cleanup record survive and only the program files stay
+    behind. If the rename cannot be done,
     the old folder is used as it is rather than orphaning
     the state in it.
     """
@@ -610,6 +642,17 @@ def default_data_dir(game_dir) -> Path:
     if legacy.is_dir():
         if (legacy / "forgehand.exe").exists() \
                 or (legacy / PROGRAM_CONFIG_NAME).exists():
+            # The merged folder: on a case-insensitive
+            # filesystem the deployed program folder and a
+            # leftover 1.x data folder are this one folder,
+            # so it can hold handler state alongside the
+            # program. That state is adopted, not abandoned:
+            # leaving it behind would orphan the journals and
+            # the vanilla backups, and the next apply would
+            # back up whatever forge is currently installed
+            # (possibly a built one) as the vanilla original.
+            if _legacy_folder_holds_state(legacy):
+                _adopt_merged_state(legacy, new)
             return new
         try:
             os.replace(legacy, new)
@@ -617,6 +660,82 @@ def default_data_dir(game_dir) -> Path:
         except OSError:
             return legacy
     return new
+
+
+# File and folder names that are handler state when they sit
+# in a legacy data folder, as opposed to program files. The
+# journal and build patterns are matched by glob in
+# _legacy_folder_holds_state and _adopt_merged_state.
+_STATE_FILE_NAMES = (CLEANUP_NAME, LOG_NAME, LOCK_NAME,
+                     ABSENT_MARK_NAME)
+_STATE_DIR_NAMES = ("backup", "Mods")
+
+
+def _legacy_state_entries(folder):
+    """The handler state entries inside a legacy folder:
+    journals, the backup folder, the Mods folder, the cleanup
+    record, and the lock, log and absence mark, as paths."""
+    folder = Path(folder)
+    entries = []
+    for name in _STATE_FILE_NAMES:
+        path = folder / name
+        if path.exists():
+            entries.append(path)
+    for name in _STATE_DIR_NAMES:
+        path = folder / name
+        if path.is_dir():
+            entries.append(path)
+    entries.extend(sorted(folder.glob("journal*.json")))
+    entries.extend(sorted(folder.glob("build*.forge")))
+    entries.extend(sorted(folder.glob("shortcut-original*")))
+    return entries
+
+
+def _legacy_folder_holds_state(folder) -> bool:
+    return bool(_legacy_state_entries(folder))
+
+
+def _adopt_merged_state(legacy, new) -> None:
+    """Move the handler state out of a merged legacy and
+    program folder into the new data folder, leaving the
+    program files exactly where they are.
+
+    Best effort per entry: a state entry that cannot be moved
+    is left in place rather than failing the run that asked
+    for the data folder. Mods contents are moved file by
+    file into a Mods folder in the new folder, and the backup
+    folder likewise, so a folder of that name the new data
+    folder already holds is merged into, never replaced.
+    """
+    legacy = Path(legacy)
+    new = Path(new)
+    try:
+        new.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    for entry in _legacy_state_entries(legacy):
+        target = new / entry.name
+        try:
+            if entry.is_dir() and target.is_dir():
+                for child in sorted(entry.iterdir()):
+                    _move_entry(child, target / child.name)
+                try:
+                    entry.rmdir()
+                except OSError:
+                    pass
+            else:
+                _move_entry(entry, target)
+        except OSError:
+            continue
+
+
+def _move_entry(entry, target) -> None:
+    if Path(target).exists():
+        return
+    try:
+        os.replace(entry, target)
+    except OSError:
+        shutil.move(str(entry), str(target))
 
 
 def clear_cleanup_absence(data_dir) -> None:
@@ -771,8 +890,8 @@ class Handler:
         to put every touched forge back if the ForgeHand
         program is deleted. Best effort: a record that cannot
         be written must never fail the work the journal write
-        belongs to, so failures are only logged. Fields setup
-        owns (the install record) are preserved as they are;
+        belongs to, so failures are only logged. Fields the
+        install record owns are preserved as they are;
         only the forge list is rebuilt here.
         """
         try:
@@ -784,8 +903,8 @@ class Handler:
                 self.log("the cleanup record is damaged and "
                          f"cannot be read ({damage}); it is "
                          "being rebuilt from the journals, and "
-                         "any install details setup recorded "
-                         "in it are lost")
+                         "any install details recorded in it "
+                         "are lost")
             record = read_cleanup_record(self.data_dir) or {}
             # This writer writes the 2.0.0 record shape, so
             # it stamps the 2.0.0 record version even over a
@@ -1541,7 +1660,7 @@ class Handler:
         is restored.
         """
         mods_dir = Path(mods_dir)
-        # The mods folder is part of the setup the docs
+        # The mods folder is part of the install the docs
         # describe, so a missing one is made rather than
         # treated as an empty one the user has to know to
         # create by hand. Making it, and reading it, sit
@@ -1600,6 +1719,16 @@ class Handler:
             release()
 
     def _sync(self, sources) -> SyncResult:
+        # A missing or damaged cleanup record is healed
+        # before anything else, even when this sync turns
+        # out to have nothing to do: the refresh rebuilds the
+        # forge list from the journals, and without it a
+        # no-op sync would leave the record the self-removal
+        # path depends on gone or broken indefinitely. A
+        # healthy record is left untouched.
+        if cleanup_record_damage(self.data_dir) is not None \
+                or not (self.data_dir / CLEANUP_NAME).exists():
+            self._refresh_cleanup_record()
         if not self.forge_path.exists():
             raise HandlerError(f"game forge not found: {self.forge_path}")
         journal = self._read_journal()

@@ -1,15 +1,17 @@
-"""Tests for the first run setup (forgehand.firstrun) and for
-the CLI filling in the game folder from the setup record.
+"""Tests for the first launch bootstrap (forgehand.firstrun)
+and for the CLI filling in the game folder from the install
+record.
 
-Everything runs in temporary folders: a fake program folder
-(with a stand-in dxgi.dll next to it, as in the release zip),
-a fake desktop, and fake game folders. A 2.0 setup never
-touches a shortcut; the shortcut stand-in (a dict of
-properties plus a marker file, because the real functions
-only work on Windows) exists for the 1.x migration tests,
-which plant a wired shortcut and check that setup puts the
-original back byte for byte. Everything else in setup runs
-for real.
+Everything runs in temporary folders: a fake desktop and
+fake game folders. Install is a deploy by copy: the
+forgehand folder and a marked stand-in dxgi.dll are placed
+in the game folder, and firstrun.bootstrap_install records
+the install from that location. The bootstrap never touches
+a shortcut; the shortcut stand-in (a dict of properties
+plus a marker file, because the real functions only work
+on Windows) exists for the 1.x migration tests, which plant
+a wired shortcut and check that the bootstrap puts the
+original back byte for byte. Everything else runs for real.
 """
 import hashlib
 import io
@@ -34,10 +36,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from forgehand import firstrun
-from forgehand import cli as fh_cli
 from forgehand.cli import main as cli_main
 from forgehand.handler import (LOCK_NAME, LOCK_STALE_SECONDS,
-                               RunLock, SyncResult)
+                               RunLock)
 
 FORGE_REL = "dlc_14/DataPC_14_dlc.forge"
 GAME_LINK_NAME = firstrun.GAME_SHORTCUT_STEM + ".lnk"
@@ -449,24 +450,14 @@ class SetupCase(unittest.TestCase):
             patcher = mock.patch.object(firstrun, name, fn)
             patcher.start()
             self.addCleanup(patcher.stop)
-        # The fixture program folder sits inside a temp folder
-        # (that is where mkdtemp puts it), and on Windows the
-        # run-from-temp guard would refuse every setup these
-        # tests make. The guard has its own tests
-        # (TempFolderGuardTests), which stop this patch and
-        # exercise the real check; every other setup test is
-        # about setup itself, so the guard is patched off here.
-        self._temp_guard = mock.patch.object(
-            firstrun, "_program_in_temp_folder", return_value=False)
-        self._temp_guard.start()
-        self.addCleanup(self._stop_temp_guard)
-        # The package setup installs: a stand-in dxgi.dll
-        # sitting next to the program folder, as it sits in
-        # the release zip. SetupCase bases live in
-        # <tmp>/program, so the package DLL is <tmp>/dxgi.dll.
+        # The DLL a deploy puts in the game folder: a
+        # stand-in carrying ForgeHand's marker bytes, as the
+        # real dxgi.dll does. The deploy helper in setup()
+        # copies these bytes into the game folder unless a
+        # file is already there (the foreign DLL tests plant
+        # their own file first and expect it left alone).
         self.dll_bytes = (b"stand-in dxgi dll bytes "
                           b"ForgeHand/dxgi-proxy")
-        (self.tmp / "dxgi.dll").write_bytes(self.dll_bytes)
         # The fixture program folder holds a stand-in
         # forgehand.exe, as the real frozen program folder
         # does. It matters on Windows: the program folder
@@ -476,11 +467,6 @@ class SetupCase(unittest.TestCase):
         # markers that tells the two apart.
         (self.base / "forgehand.exe").write_bytes(
             b"stand-in program")
-
-    def _stop_temp_guard(self):
-        if self._temp_guard is not None:
-            self._temp_guard.stop()
-            self._temp_guard = None
 
     def make_game(self, name="game"):
         game = self.tmp / name
@@ -496,9 +482,33 @@ class SetupCase(unittest.TestCase):
         self.fake.plant(link, **merged)
         return link
 
+    def deploy(self, game):
+        """Put ForgeHand into the game folder the way a user
+        or a Vortex deploy does: the forgehand program folder
+        (a stand-in forgehand.exe inside it) and the marked
+        dxgi.dll, placed by plain file writes, no ForgeHand
+        code involved. A dxgi.dll already in the game folder
+        is left exactly as it is. Returns the deployed
+        program folder, and makes it this case's base: the
+        record the bootstrap writes lives there."""
+        deployed = Path(game) / "forgehand"
+        deployed.mkdir(parents=True, exist_ok=True)
+        (deployed / "forgehand.exe").write_bytes(
+            b"stand-in program")
+        if not (Path(game) / "dxgi.dll").exists():
+            (Path(game) / "dxgi.dll").write_bytes(self.dll_bytes)
+        self.base = deployed
+        return deployed
+
     def setup(self, game, **kw):
-        return firstrun.setup_first_run(
-            game, FORGE_REL, base_dir=self.base,
+        """Deploy into the game folder, then run the first
+        launch bootstrap from the deployed location. This is
+        the old setup() helper retargeted: setup_first_run is
+        gone, and bootstrap_install is the entry point that
+        records an install now."""
+        deployed = self.deploy(game)
+        return firstrun.bootstrap_install(
+            game, FORGE_REL, base_dir=deployed,
             desktop=self.desktop, **kw)
 
     def plant_legacy_install(self, game, kind="lnk"):
@@ -573,7 +583,19 @@ class SetupCase(unittest.TestCase):
                     b"original shortcut bytes").hexdigest(),
                 "launch_url": firstrun.GAME_LAUNCH_URL,
                 "forges": []}
-        firstrun.write_config(self.base, {
+        # A 1.x install wrote its version 2 config into the
+        # program folder it installed in the game folder as
+        # well as next to the program it ran from, so the
+        # record is planted in the game folder's forgehand
+        # folder here, and that folder becomes this case's
+        # base: it is where the bootstrap reads the legacy
+        # record from and writes the version 3 record to.
+        deployed = Path(game) / "forgehand"
+        deployed.mkdir(parents=True, exist_ok=True)
+        (deployed / "forgehand.exe").write_bytes(
+            b"stand-in program")
+        self.base = deployed
+        firstrun.write_config(deployed, {
             "version": 2, "game_dir": str(game),
             "forge": FORGE_REL, "data_dir": None,
             "launcher": str(launcher), "shortcut": record,
@@ -707,7 +729,7 @@ class DataDirCollisionTests(unittest.TestCase):
 
 
 class SetupTests(SetupCase):
-    def test_setup_installs_the_program_and_the_dll(self):
+    def test_bootstrap_records_the_deployed_install(self):
         game = self.make_game()
         link = self.plant_game_link()
         before = sorted(p.name for p in self.desktop.iterdir())
@@ -729,13 +751,15 @@ class SetupTests(SetupCase):
         self.assertEqual(config["sync_contract"], 2)
         self.assertNotIn("shortcut", config)
         self.assertNotIn("launcher", config)
-        # the program folder was copied into the game folder,
-        # with its own copy of the setup record next to the
-        # program there
+        # the deploy put the program folder in the game
+        # folder, and the record sits next to the program
+        # there
         self.assertTrue((game / "forgehand").is_dir())
         installed = firstrun.read_config(game / "forgehand")
         self.assertEqual(installed["game_dir"], str(game))
-        # the DLL landed in the game folder, byte for byte
+        # the DLL the deploy put in the game folder is still
+        # there, byte for byte: the bootstrap verified it in
+        # place and copied nothing
         self.assertEqual((game / "dxgi.dll").read_bytes(),
                          self.dll_bytes)
         # no launcher file, and the desktop is untouched: the
@@ -807,10 +831,11 @@ class SetupTests(SetupCase):
         self.assertFalse(link.exists())
         self.assertEqual(url_path.read_bytes(), url_bytes)
 
-    def test_setup_without_a_game_shortcut(self):
+    def test_bootstrap_without_a_game_shortcut(self):
         # No desktop shortcut for the game anywhere: a 2.0
-        # setup does not need one. The DLL in the game folder
-        # is the trigger, so setup simply installs.
+        # install does not need one. The DLL in the game
+        # folder is the trigger, so the bootstrap simply
+        # records the install.
         game = self.make_game()
         result = self.setup(game)
         self.assertTrue(result.ok, result.message)
@@ -820,39 +845,14 @@ class SetupTests(SetupCase):
         self.assertEqual(self.fake.updates, [])
         self.assertEqual(self.fake.reads, [])
 
-    def test_setup_twice_with_same_settings_is_fine(self):
-        game = self.make_game()
-        self.plant_game_link()
-        self.assertTrue(self.setup(game).ok)
-        again = self.setup(game)
-        self.assertTrue(again.ok, again.message)
-        self.assertIn("already set up", again.message)
-        # if the DLL goes missing, setup puts it back
-        (game / "dxgi.dll").unlink()
-        third = self.setup(game)
-        self.assertTrue(third.ok, third.message)
-        self.assertIn("already set up", third.message)
-        self.assertEqual((game / "dxgi.dll").read_bytes(),
-                         self.dll_bytes)
-        # a refreshed package DLL replaces ForgeHand's own
-        # installed one (the recorded hash is what proves the
-        # file in the game folder is ForgeHand's to replace)
-        (self.tmp / "dxgi.dll").write_bytes(
-            b"newer dll bytes ForgeHand/dxgi-proxy")
-        fourth = self.setup(game)
-        self.assertTrue(fourth.ok, fourth.message)
-        self.assertEqual((game / "dxgi.dll").read_bytes(),
-                         b"newer dll bytes ForgeHand/dxgi-proxy")
-
-    def test_setup_explains_a_permission_failure(self):
-        # A write Windows refuses (the program put in a
-        # protected folder, or a protected game folder)
+    def test_bootstrap_explains_a_permission_failure(self):
+        # A write Windows refuses (a protected game folder)
         # reaches the user as plain words naming the likely
         # cause, not as the raw system error.
         game = self.make_game()
         self.plant_game_link()
         with mock.patch.object(
-                firstrun, "_install_dll",
+                firstrun, "write_config",
                 side_effect=PermissionError(
                     13, "Permission denied")):
             result = self.setup(game)
@@ -861,26 +861,14 @@ class SetupTests(SetupCase):
         self.assertIn("protected", result.message)
         self.assertNotIn("Errno", result.message)
 
-    def test_setup_for_a_different_game_is_refused(self):
-        game_a = self.make_game("game-a")
-        game_b = self.make_game("game-b")
-        self.plant_game_link()
-        self.assertTrue(self.setup(game_a).ok)
-        result = self.setup(game_b)
-        self.assertFalse(result.ok)
-        self.assertIn("already set up for a different game folder",
-                      result.message)
-        self.assertIn("uninstall", result.message)
-        config = firstrun.read_config(self.base)
-        self.assertEqual(config["game_dir"], str(game_a))
-        self.assertFalse((game_b / "dxgi.dll").exists())
-        self.assertFalse((game_b / "forgehand").exists())
-
-    def test_setup_refuses_a_foreign_dll(self):
+    def test_bootstrap_refuses_a_foreign_dll(self):
         # A dxgi.dll already in the game folder that is not
         # ForgeHand's (another mod's or tool's file) stops
-        # setup cold: it is never overwritten, and nothing
-        # else is installed either.
+        # the bootstrap cold: it is never overwritten, never
+        # adopted, and no record is written for it either.
+        # The forgehand folder itself is the deploy's, put
+        # there before the bootstrap runs, so what the
+        # refusal guarantees is that no config appears in it.
         game = self.make_game()
         foreign = game / "dxgi.dll"
         foreign.write_bytes(b"someone else's dxgi dll")
@@ -892,22 +880,21 @@ class SetupTests(SetupCase):
         self.assertEqual(foreign.read_bytes(),
                          b"someone else's dxgi dll")
         self.assertIsNone(firstrun.read_config(self.base))
-        self.assertFalse((game / "forgehand").exists())
         self.assertEqual(self.fake.updates, [])
 
-    def test_setup_in_place_verifies_instead_of_copying(self):
-        # The Vortex deploy case: the program folder already
-        # sits inside the game folder and the package DLL is
-        # the game folder's dxgi.dll itself. Setup verifies
-        # in place, copies nothing, and records the DLL that
-        # is there.
+    def test_bootstrap_in_place_verifies_instead_of_copying(self):
+        # The deploy case, which is the only case now: the
+        # program folder already sits inside the game folder
+        # and the DLL beside it is the game folder's dxgi.dll
+        # itself. The bootstrap verifies in place, copies
+        # nothing, and records the DLL that is there.
         game = self.make_game()
         base = game / "forgehand"
         base.mkdir()
         (base / "forgehand.exe").write_bytes(b"stand-in exe")
         deployed = b"deployed dll bytes ForgeHand/dxgi-proxy"
         (game / "dxgi.dll").write_bytes(deployed)
-        result = firstrun.setup_first_run(
+        result = firstrun.bootstrap_install(
             game, FORGE_REL, base_dir=base, desktop=self.desktop)
         self.assertTrue(result.ok, result.message)
         self.assertEqual((game / "dxgi.dll").read_bytes(),
@@ -918,45 +905,17 @@ class SetupTests(SetupCase):
             config["dll_sha256"],
             hashlib.sha256(deployed).hexdigest())
 
-    def test_setup_in_place_refuses_a_foreign_dll(self):
-        # The in-place route does not run on presence: a
-        # game folder dxgi.dll without ForgeHand's marker
-        # (ReShade's, say) is foreign there too, and setup
-        # refuses it instead of recording it as ForgeHand's
-        # and deleting it at a later unsetup.
-        game = self.make_game()
-        base = game / "forgehand"
-        base.mkdir()
-        (base / "forgehand.exe").write_bytes(b"stand-in exe")
-        (game / "dxgi.dll").write_bytes(b"someone else's dll")
-        result = firstrun.setup_first_run(
-            game, FORGE_REL, base_dir=base, desktop=self.desktop)
-        self.assertFalse(result.ok)
-        self.assertIn("another dxgi.dll", result.message)
-        self.assertEqual((game / "dxgi.dll").read_bytes(),
-                         b"someone else's dll")
-        self.assertIsNone(firstrun.read_config(base))
-
-    def test_setup_refuses_a_package_dll_without_the_marker(self):
-        # The DLL beside the program folder in the package
-        # is identified by its marker too: a package whose
-        # dxgi.dll is not ForgeHand's DLL is not installed
-        # from.
-        game = self.make_game()
-        (self.tmp / "dxgi.dll").write_bytes(b"not the dll")
-        result = self.setup(game)
-        self.assertFalse(result.ok)
-        self.assertIn("does not carry ForgeHand's marker",
-                      result.message)
-        self.assertFalse((game / "dxgi.dll").exists())
-        self.assertIsNone(firstrun.read_config(self.base))
-
-    def test_setup_upgrades_a_version_1_record(self):
+    def test_bootstrap_upgrades_a_version_1_record(self):
         game = self.make_game()
         link = self.plant_game_link()
         old_link = self.desktop / firstrun.OLD_SHORTCUT_FILE
         old_link.write_bytes(b"the version 1.0 shortcut")
-        firstrun.write_config(self.base, {
+        # the version 1 record sits in the deployed program
+        # folder, where a 1.x install in the game folder
+        # left its own copy
+        deployed = game / "forgehand"
+        deployed.mkdir(parents=True)
+        firstrun.write_config(deployed, {
             "version": 1, "game_dir": str(game),
             "forge": FORGE_REL, "data_dir": None,
             "shortcut": str(old_link)})
@@ -972,14 +931,20 @@ class SetupTests(SetupCase):
         self.assertEqual(self.fake.props[str(link)],
                          ORIGINAL_PROPS)
 
-    def test_setup_needs_the_forge_in_the_game_folder(self):
+    def test_bootstrap_needs_the_forge_in_the_game_folder(self):
         bare = self.tmp / "not-a-game"
         bare.mkdir()
         result = self.setup(bare)
         self.assertFalse(result.ok)
         self.assertIsNone(firstrun.read_config(self.base))
         self.assertEqual(self.fake.updates, [])
-        missing = self.setup(self.tmp / "no-such-folder")
+        # a folder that is not there at all: the bootstrap
+        # is called directly here, because the deploy helper
+        # would create the folder it is meant to deploy into
+        missing = firstrun.bootstrap_install(
+            self.tmp / "no-such-folder", FORGE_REL,
+            base_dir=self.tmp / "no-such-folder" / "forgehand",
+            desktop=self.desktop)
         self.assertFalse(missing.ok)
 
     def test_unrelated_shortcuts_are_never_touched(self):
@@ -999,12 +964,12 @@ class SetupTests(SetupCase):
 
 
 class MigrationTests(SetupCase):
-    """Setup against a planted 1.x install: the shortcut
-    wiring comes undone completely (the original shortcut
-    back byte for byte from the kept copy, hash checked, and
-    the launcher file deleted) before the DLL install
-    proceeds, and a shortcut that cannot be put back stops
-    the migration with nothing half done."""
+    """The bootstrap against a planted 1.x install: the
+    shortcut wiring comes undone completely (the original
+    shortcut back byte for byte from the kept copy, hash
+    checked, and the launcher file deleted) before the
+    bootstrap writes its record, and a shortcut that cannot
+    be put back stops the migration with nothing half done."""
 
     def test_migration_restores_a_lnk_shortcut_byte_for_byte(self):
         game = self.make_game()
@@ -1063,9 +1028,12 @@ class MigrationTests(SetupCase):
 
     def test_migration_stops_when_the_shortcut_cannot_be_put_back(self):
         # The shortcut is still wired but the kept copy of
-        # the original is gone: setup stops, says why, and
-        # nothing is half migrated (the launcher stays, no
-        # DLL is installed, the old record stays).
+        # the original is gone: the bootstrap stops, says
+        # why, and nothing is half migrated (the launcher
+        # stays, the old record stays). The deployed files
+        # themselves are not the bootstrap's to remove: the
+        # DLL the deploy put in the game folder stays there,
+        # byte for byte, so the next launch can try again.
         game = self.make_game()
         _link, copy_path, _data = self.plant_legacy_install(game)
         copy_path.unlink()
@@ -1073,89 +1041,11 @@ class MigrationTests(SetupCase):
         self.assertFalse(result.ok)
         self.assertIn("cannot be put back", result.message)
         self.assertTrue(self.launcher_for(game).exists())
-        self.assertFalse((game / "dxgi.dll").exists())
-        self.assertFalse((game / "forgehand").exists())
+        self.assertEqual((game / "dxgi.dll").read_bytes(),
+                         self.dll_bytes)
+        self.assertTrue((game / "forgehand").is_dir())
         config = firstrun.read_config(self.base)
         self.assertEqual(config["version"], 2)
-
-
-class TempFolderGuardTests(SetupCase):
-    """Setup refuses to run from a Windows temp folder. That
-    is where the program lands when it is run from inside
-    the downloaded zip without being extracted first, and
-    Windows cleaning the folder out later would look exactly
-    like a removal to the launcher, which would then remove
-    an install that never really existed anywhere else."""
-
-    def setUp(self):
-        super().setUp()
-        # These tests exercise the real guard; SetupCase
-        # patches it off for the other setup tests.
-        self._stop_temp_guard()
-        # A controlled home, so the profile component rule
-        # answers the same on any host: on a Windows host the
-        # fixture folders sit under the real profile temp
-        # folder, which would fire that rule on its own.
-        home = self.tmp / "home"
-        home.mkdir()
-        patcher = mock.patch.object(
-            Path, "home", classmethod(lambda cls: home))
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def test_setup_refuses_a_temp_folder(self):
-        game = self.make_game()
-        self.plant_game_link()
-        temp_root = self.tmp / "Temp"
-        base = temp_root / "forgehand"
-        # the package DLL for that base sits next to it, so
-        # the refusal below is the temp guard's, not the
-        # missing DLL check's
-        temp_root.mkdir(parents=True, exist_ok=True)
-        (temp_root / "dxgi.dll").write_bytes(b"stand-in dll")
-        with mock.patch.object(sys, "platform", "win32"), \
-                mock.patch.object(
-                    firstrun, "_temp_folder_roots",
-                    return_value=[temp_root]):
-            result = firstrun.setup_first_run(
-                game, FORGE_REL, base_dir=base,
-                desktop=self.desktop)
-        self.assertFalse(result.ok)
-        self.assertIn("temporary folder", result.message)
-        self.assertIn("extract the zip", result.message)
-        # nothing was written anywhere
-        self.assertIsNone(firstrun.read_config(base))
-        self.assertFalse((game / "dxgi.dll").exists())
-        self.assertFalse((game / "forgehand").exists())
-        self.assertEqual(self.fake.updates, [])
-
-    def test_setup_refuses_a_temp_component_under_the_profile(self):
-        game = self.make_game()
-        self.plant_game_link()
-        home = self.tmp / "profile"
-        base = home / "Downloads" / "Temp" / "forgehand"
-        with mock.patch.object(sys, "platform", "win32"), \
-                mock.patch.object(
-                    firstrun, "_temp_folder_roots",
-                    return_value=[self.tmp / "system-temp"]), \
-                mock.patch.object(
-                    Path, "home",
-                    classmethod(lambda cls: home)):
-            result = firstrun.setup_first_run(
-                game, FORGE_REL, base_dir=base,
-                desktop=self.desktop)
-        self.assertFalse(result.ok)
-        self.assertIn("temporary folder", result.message)
-
-    def test_setup_runs_from_a_normal_folder(self):
-        game = self.make_game()
-        self.plant_game_link()
-        with mock.patch.object(sys, "platform", "win32"), \
-                mock.patch.object(
-                    firstrun, "_temp_folder_roots",
-                    return_value=[self.tmp / "Temp"]):
-            result = self.setup(game)
-        self.assertTrue(result.ok, result.message)
 
 
 class UnsetupTests(SetupCase):
@@ -1199,7 +1089,7 @@ class UnsetupTests(SetupCase):
         result = self.unsetup()
         self.assertTrue(result.ok, result.message)
         self.assertIn("left in place", result.message)
-        self.assertIn("setup record was kept", result.message)
+        self.assertIn("install record was kept", result.message)
         self.assertEqual((game / "dxgi.dll").read_bytes(),
                          b"a changed dll")
         self.assertIsNotNone(firstrun.read_config(self.base))
@@ -1245,10 +1135,10 @@ class UnsetupTests(SetupCase):
         self.assertFalse(self.launcher_for(game).exists())
         self.assertIsNone(firstrun.read_config(self.base))
 
-    def test_unsetup_when_not_set_up(self):
+    def test_unsetup_when_not_installed(self):
         result = self.unsetup()
         self.assertTrue(result.ok, result.message)
-        self.assertIn("not set up", result.message)
+        self.assertIn("not installed", result.message)
 
     def test_unsetup_with_damaged_config_removes_nothing(self):
         game = self.make_game()
@@ -1296,11 +1186,11 @@ class UnsetupTests(SetupCase):
         self.assertIsNone(firstrun.read_config(self.base))
 
 class CleanupRecordTests(SetupCase):
-    """The cleanup record is a joint product: setup writes
-    the shortcut and launch fields, the handler keeps the
-    forge list in step with its journals. These tests run a
-    real handler over a fixture forge and read the record the
-    launcher's removal path would work from."""
+    """The cleanup record is a joint product: the bootstrap
+    writes the install fields, the handler keeps the forge
+    list in step with its journals. These tests run a real
+    handler over a fixture forge and read the record the
+    DLL's removal path would work from."""
 
     def setUp(self):
         super().setUp()
@@ -1359,7 +1249,7 @@ class CleanupRecordTests(SetupCase):
         self.assertEqual(sha256_file(backup),
                          entry["vanilla_sha256"])
 
-    def test_setup_after_apply_keeps_the_forge_list(self):
+    def test_bootstrap_after_apply_keeps_the_forge_list(self):
         self.apply_mods()
         record = self.read_record()
         self.assertEqual(len(record["forges"]), 1)
@@ -1557,39 +1447,23 @@ class CliTests(SetupCase):
         path.write_bytes(mod_payload({111: b"CHANGED" * 20}))
         return path
 
-    def patch_candidates(self, epic=(), ubisoft=()):
-        for name, found in (
-                ("_epic_install_candidates", epic),
-                ("_ubisoft_install_candidates", ubisoft)):
-            patcher = mock.patch.object(
-                firstrun, name, return_value=list(found))
-            patcher.start()
-            self.addCleanup(patcher.stop)
+    def bootstrap(self, game):
+        """Record the install for a CliTests game the new
+        way: deploy the files into the game folder and run
+        firstrun.bootstrap_install from there (the SetupCase
+        setup helper). This replaces the setup command these
+        tests used to drive; there is no setup command any
+        more. It also points this case's base at the deployed
+        folder, which is where run_cli's program_dir patch
+        has to point for the record to be found."""
+        result = self.setup(game)
+        self.assertTrue(result.ok, result.message)
 
-    def test_setup_and_unsetup_commands(self):
-        game = self.make_game()
-        link = self.plant_game_link()
-        rc = self.run_cli(["--game", str(game), "--forge", FORGE_REL,
-                           "setup"])
-        self.assertEqual(rc, 0)
-        config = firstrun.read_config(self.base)
-        self.assertEqual(config["game_dir"], str(game))
-        self.assertTrue((game / "dxgi.dll").exists())
-        self.assertEqual(self.fake.props[str(link)],
-                         ORIGINAL_PROPS)
-        rc = self.run_cli(["unsetup"])
-        self.assertEqual(rc, 0)
-        self.assertIsNone(firstrun.read_config(self.base))
-        self.assertFalse((game / "dxgi.dll").exists())
-        self.assertEqual(self.fake.props[str(link)],
-                         ORIGINAL_PROPS)
-
-    def test_uninstall_restores_and_removes_the_setup(self):
+    def test_uninstall_restores_and_removes_the_install(self):
         game = self.make_real_game()
         link = self.plant_game_link()
         vanilla = (game / FORGE_REL).read_bytes()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         self.assertEqual(
             self.run_cli(["--game", str(game), "apply", "--mod",
                           str(self.payload_file())]), 0)
@@ -1598,14 +1472,19 @@ class CliTests(SetupCase):
         rc, out = self.run_cli_captured(["uninstall"])
         self.assertEqual(rc, 0, out)
         # the forge is back to the vanilla bytes, and the
-        # install is gone: no record, no DLL, no installed
-        # program folder, and ForgeHand's state files in the
-        # data folder deleted (the Mods folder stays)
+        # install is gone: no record, no DLL, and ForgeHand's
+        # state files in the data folder deleted (the Mods
+        # folder stays). The program folder itself stays:
+        # the running program lives in it, so the uninstall
+        # leaves it for the user to delete by hand, which
+        # the old setup flow never had to say because its
+        # running program lived outside the game folder.
         self.assertEqual((game / FORGE_REL).read_bytes(),
                          vanilla)
         self.assertIsNone(firstrun.read_config(self.base))
         self.assertFalse((game / "dxgi.dll").exists())
-        self.assertFalse((game / "forgehand").exists())
+        self.assertTrue((game / "forgehand").is_dir())
+        self.assertIn("can be deleted by hand", out)
         data = game / "ForgeHandData"
         self.assertFalse((data / "cleanup.json").exists())
         self.assertFalse((data / "backup").exists())
@@ -1619,8 +1498,7 @@ class CliTests(SetupCase):
         # even as it deletes ForgeHand's own state around them.
         game = self.make_real_game()
         self.plant_game_link()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         payload = game / "ForgeHandData" / "Mods" \
             / "0001_-_ACVI_Test_A.data"
         payload.parent.mkdir(parents=True, exist_ok=True)
@@ -1638,8 +1516,7 @@ class CliTests(SetupCase):
         # with no record left to remove it by.
         game = self.make_real_game()
         self.plant_game_link()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         (game / "dxgi.dll").write_bytes(b"a changed dll")
         rc, out = self.run_cli_captured(["uninstall"])
         self.assertEqual(rc, 1, out)
@@ -1654,8 +1531,7 @@ class CliTests(SetupCase):
     def test_uninstall_stops_when_a_forge_cannot_be_put_back(self):
         game = self.make_real_game()
         self.plant_game_link()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         self.assertEqual(
             self.run_cli(["--game", str(game), "apply", "--mod",
                           str(self.payload_file())]), 0)
@@ -1673,84 +1549,30 @@ class CliTests(SetupCase):
         self.assertEqual((game / FORGE_REL).read_bytes(),
                          b"updated game bytes")
 
-    def test_uninstall_after_setup_only(self):
+    def test_uninstall_after_bootstrap_only(self):
         # Nothing was ever applied: the restore has nothing
-        # to do, and the undo still goes ahead.
+        # to do, and the undo still goes ahead. The program
+        # folder stays, as in the full uninstall test: the
+        # running program lives in it.
         game = self.make_game()
         self.plant_game_link()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         rc, out = self.run_cli_captured(["uninstall"])
         self.assertEqual(rc, 0, out)
         self.assertIsNone(firstrun.read_config(self.base))
         self.assertFalse((game / "dxgi.dll").exists())
-        self.assertFalse((game / "forgehand").exists())
+        self.assertTrue((game / "forgehand").is_dir())
 
-    def test_uninstall_when_never_set_up(self):
+    def test_uninstall_when_never_installed(self):
         rc, out = self.run_cli_captured(["uninstall"])
         self.assertEqual(rc, 1)
-        self.assertIn("not set up", out)
+        self.assertIn("not installed", out)
         self.assertIsNone(firstrun.read_config(self.base))
 
-    def test_setup_detects_the_game_and_asks(self):
+    def test_no_arguments_reports_the_recorded_install(self):
         game = self.make_game()
         self.plant_game_link()
-        self.patch_candidates(epic=[str(game)])
-        with mock.patch("builtins.input", return_value=""):
-            rc, out = self.run_cli_captured(["setup"])
-        self.assertEqual(rc, 0, out)
-        self.assertIn(str(game), out)
-        config = firstrun.read_config(self.base)
-        self.assertEqual(config["game_dir"], str(game))
-
-    def test_setup_detection_declined_changes_nothing(self):
-        game = self.make_game()
-        self.patch_candidates(epic=[str(game)])
-        with mock.patch("builtins.input", return_value="n"):
-            rc, out = self.run_cli_captured(["setup"])
-        self.assertEqual(rc, 1)
-        self.assertIsNone(firstrun.read_config(self.base))
-        self.assertFalse((game / "dxgi.dll").exists())
-
-    def test_setup_detection_counts_a_folder_named_twice_once(self):
-        game = self.make_game()
-        self.plant_game_link()
-        self.patch_candidates(epic=[str(game)],
-                              ubisoft=[str(game)])
-        with mock.patch("builtins.input", return_value=""):
-            rc, out = self.run_cli_captured(["setup"])
-        self.assertEqual(rc, 0, out)
-        config = firstrun.read_config(self.base)
-        self.assertEqual(config["game_dir"], str(game))
-
-    def test_setup_detection_refuses_two_candidates(self):
-        one = self.make_game("game-one")
-        two = self.make_game("game-two")
-        self.patch_candidates(epic=[str(one)],
-                              ubisoft=[str(two)])
-        rc, out = self.run_cli_captured(["setup"])
-        self.assertEqual(rc, 1)
-        self.assertIn(str(one), out)
-        self.assertIn(str(two), out)
-        self.assertIsNone(firstrun.read_config(self.base))
-
-    def test_setup_detection_skips_a_folder_that_is_not_the_game(self):
-        # A folder a launcher names that holds neither the
-        # game program nor the dlc_14 forge is not offered:
-        # as far as setup is concerned, nothing was found.
-        bare = self.tmp / "some-other-game"
-        bare.mkdir()
-        self.patch_candidates(epic=[str(bare)])
-        rc, out = self.run_cli_captured(["setup"])
-        self.assertEqual(rc, 1)
-        self.assertIn("--game", out)
-        self.assertIsNone(firstrun.read_config(self.base))
-
-    def test_no_arguments_reports_the_recorded_setup(self):
-        game = self.make_game()
-        self.plant_game_link()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         with mock.patch("builtins.input", return_value=""):
             rc, out = self.run_cli_captured([])
         self.assertEqual(rc, 0, out)
@@ -1759,35 +1581,24 @@ class CliTests(SetupCase):
         self.assertIn("forgehand uninstall", out)
         self.assertNotIn("shortcut", out.lower())
 
-    def test_no_arguments_runs_setup_when_nothing_is_recorded(self):
+    def test_no_arguments_without_a_record_says_how_to_install(self):
+        # Nothing is recorded: a bare run no longer detects
+        # a game folder, prompts to confirm one, or installs
+        # anything. It says in plain words to put the files
+        # in the game folder and launch the game, and it
+        # changes nothing on disk.
         game = self.make_game()
         self.plant_game_link()
-        self.patch_candidates(epic=[str(game)])
-        answers = iter(["", ""])
-        with mock.patch(
-                "builtins.input",
-                side_effect=lambda prompt="": next(answers)):
+        with mock.patch("builtins.input", return_value=""):
             rc, out = self.run_cli_captured([])
         self.assertEqual(rc, 0, out)
-        config = firstrun.read_config(self.base)
-        self.assertEqual(config["game_dir"], str(game))
-
-    def test_setup_command_needs_a_game_folder(self):
-        # No --game: setup looks for the game folder first
-        # (see DetectSetupTests). With both candidate sources
-        # finding nothing, it stops and says to pass --game.
-        with mock.patch.object(
-                firstrun, "_epic_install_candidates",
-                return_value=[]), \
-                mock.patch.object(
-                    firstrun, "_ubisoft_install_candidates",
-                    return_value=[]):
-            out = io.StringIO()
-            with redirect_stdout(out):
-                rc = self.run_cli(["setup"])
-        self.assertEqual(rc, 1)
-        self.assertIn("--game", out.getvalue())
+        self.assertIn("not installed yet", out)
+        self.assertIn("put the dxgi.dll and the forgehand "
+                      "folder", out)
+        self.assertIn("launch the game", out)
         self.assertIsNone(firstrun.read_config(self.base))
+        self.assertFalse((game / "dxgi.dll").exists())
+        self.assertFalse((game / "forgehand").exists())
 
     def test_cli_tolerates_a_stream_without_reconfigure(self):
         # A captured stream, like the ones tests and tools
@@ -1827,29 +1638,8 @@ class CliTests(SetupCase):
         self.assertEqual(stream.encoding, "utf-8")
         self.assertEqual(stream.errors, "replace")
 
-    def test_command_without_game_or_setup_is_a_usage_error(self):
+    def test_command_without_game_or_record_is_a_usage_error(self):
         self.assertEqual(self.run_cli(["status"]), 2)
-
-    def test_launch_uses_the_recorded_game_folder(self):
-        from test_forgehand import build_fixture_forge, mod_payload
-        game = self.tmp / "realgame"
-        forge_file = game / FORGE_REL
-        forge_file.parent.mkdir(parents=True)
-        build_fixture_forge(forge_file)
-        original = forge_file.read_bytes()
-        mods = self.tmp / "mods"
-        mods.mkdir()
-        (mods / "0001_-_ACVI_Test_A.data").write_bytes(
-            mod_payload({111: b"CHANGED" * 20}))
-        rc = self.run_cli(["--game", str(game), "--forge", FORGE_REL,
-                           "--data-dir", str(self.tmp / "data"),
-                           "setup"])
-        self.assertEqual(rc, 0)
-        # no --game here: the recorded folder is used
-        rc = self.run_cli(["launch", "--mods", str(mods),
-                           "--no-launch"])
-        self.assertEqual(rc, 0)
-        self.assertNotEqual(forge_file.read_bytes(), original)
 
     def test_sync_command_applies_restores_and_reports(self):
         # The DLL contract: sync performs the multi-forge
@@ -1860,8 +1650,7 @@ class CliTests(SetupCase):
         game = self.make_real_game()
         self.plant_game_link()
         vanilla = (game / FORGE_REL).read_bytes()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         mods = game / "ForgeHandData" / "Mods"
         mods.mkdir(parents=True, exist_ok=True)
         payload = mods / "0001_-_ACVI_Test_A.data"
@@ -1886,8 +1675,7 @@ class CliTests(SetupCase):
         # code is what the DLL acts on: nonzero, game stopped.
         game = self.make_real_game()
         self.plant_game_link()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         self.assertEqual(
             self.run_cli(["--game", str(game), "apply", "--mod",
                           str(self.payload_file())]), 0)
@@ -1908,8 +1696,7 @@ class CliTests(SetupCase):
         # answer the same way.
         game = self.make_real_game()
         self.plant_game_link()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         data = game / "ForgeHandData"
         lock = RunLock(data)
         lock.acquire()
@@ -1933,32 +1720,6 @@ class CliTests(SetupCase):
         finally:
             lock.release()
 
-    def test_launch_command_under_a_held_lock_exits_three(self):
-        # Launch shares the sync result with sync, so the
-        # already running case has one meaning in both
-        # commands: exit 3 and the standing down message,
-        # with launch adding that the game was not launched.
-        # (Before the fix, launch mapped the same result to
-        # exit 1 and "launch stopped".)
-        game = self.make_real_game()
-        self.plant_game_link()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
-        data = game / "ForgeHandData"
-        lock = RunLock(data)
-        lock.acquire()
-        try:
-            rc, out = self.run_cli_captured(
-                ["launch", "--no-launch"])
-            self.assertEqual(rc, 3, out)
-            self.assertIn("another ForgeHand sync is already "
-                          "running", out)
-            self.assertIn("standing down", out)
-            self.assertIn("the game was not launched", out)
-            self.assertNotIn("launch stopped", out)
-        finally:
-            lock.release()
-
     def test_sync_command_takes_over_a_stale_lock(self):
         # A lock left behind by a run that stopped is stale,
         # not held: the sync takes it over and runs, and the
@@ -1968,8 +1729,7 @@ class CliTests(SetupCase):
         game = self.make_real_game()
         self.plant_game_link()
         vanilla = (game / FORGE_REL).read_bytes()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         mods = game / "ForgeHandData" / "Mods"
         mods.mkdir(parents=True, exist_ok=True)
         (mods / "0001_-_ACVI_Test_A.data").write_bytes(
@@ -1994,8 +1754,7 @@ class CliTests(SetupCase):
         # wearing 3 would launch an unsynced game.
         game = self.make_real_game()
         self.plant_game_link()
-        self.assertEqual(
-            self.run_cli(["--game", str(game), "setup"]), 0)
+        self.bootstrap(game)
         self.assertEqual(
             self.run_cli(["--game", str(game), "apply", "--mod",
                           str(self.payload_file())]), 0)
@@ -2046,11 +1805,9 @@ class WindowsFileSemanticsTests(unittest.TestCase):
     """Windows file behaviour the Linux filesystem cannot show
     directly, played with stand-ins: replacing or deleting a
     read-only file fails there, the script host child process
-    must not inherit standard input, a recorded setup path
-    matches the same folder typed in a different case, and a
-    launch target Windows cannot open is a message, not a
-    crash. Each test names the real-machine failure it stands
-    in for."""
+    must not inherit standard input, and a recorded path
+    matches the same folder typed in a different case. Each
+    test names the real-machine failure it stands in for."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -2123,78 +1880,30 @@ class WindowsFileSemanticsTests(unittest.TestCase):
         self.assertFalse(config.exists())
         self.assertIn(mock.call(config), clr.call_args_list)
 
-    def test_same_settings_matches_slash_variants(self):
-        existing = {"game_dir": r"C:\Games\Syndicate",
-                    "forge": FORGE_REL, "data_dir": None}
-        self.assertTrue(firstrun._same_settings(
-            existing, Path("C:/Games/Syndicate/"), FORGE_REL,
-            None))
+    def test_same_recorded_path_matches_slash_variants(self):
+        # _same_settings is gone with the setup flow; the
+        # path comparison that survives is _same_recorded_path,
+        # the one the bootstrap's in-place check and the
+        # removal paths use, and it keeps the same rules.
+        self.assertTrue(firstrun._same_recorded_path(
+            r"C:\Games\Syndicate", "C:/Games/Syndicate/"))
 
-    def test_same_settings_case_matches_only_on_windows(self):
+    def test_same_recorded_path_case_matches_only_on_windows(self):
         # Folders are not case sensitive on Windows: the same
-        # game folder typed in a different case than setup
-        # recorded is the same setup, not a different one to
-        # refuse. Off Windows the case difference is real.
-        existing = {"game_dir": r"c:\games\syndicate",
-                    "forge": FORGE_REL, "data_dir": None}
+        # game folder typed in a different case than the
+        # record holds is the same folder, not a different
+        # one. Off Windows the case difference is real.
         with mock.patch.object(sys, "platform", "linux"):
-            self.assertFalse(firstrun._same_settings(
-                existing, Path("C:/Games/Syndicate"), FORGE_REL,
-                None))
+            self.assertFalse(firstrun._same_recorded_path(
+                r"c:\games\syndicate", "C:/Games/Syndicate"))
         with mock.patch.object(sys, "platform", "win32"):
-            self.assertTrue(firstrun._same_settings(
-                existing, Path("C:/Games/Syndicate"), FORGE_REL,
-                None))
+            self.assertTrue(firstrun._same_recorded_path(
+                r"c:\games\syndicate", "C:/Games/Syndicate"))
 
-    def test_same_settings_still_refuses_a_different_folder(self):
-        existing = {"game_dir": r"C:\Games\Syndicate",
-                    "forge": FORGE_REL, "data_dir": None}
+    def test_same_recorded_path_still_refuses_a_different_folder(self):
         with mock.patch.object(sys, "platform", "win32"):
-            self.assertFalse(firstrun._same_settings(
-                existing, Path("C:/Games/Other"), FORGE_REL,
-                None))
-
-    def _launch_args(self):
-        return types.SimpleNamespace(
-            mods=None, no_launch=False,
-            launch_target="uplay://launch/1875/0")
-
-    def _launch_handler(self):
-        return types.SimpleNamespace(
-            data_dir=Path("unused"),
-            sync=lambda mods: SyncResult(True, "none",
-                                         "the mods are synced"))
-
-    def test_launch_reports_a_target_windows_cannot_open(self):
-        # os.startfile exists only on Windows, so no Linux run
-        # ever reaches it; when the launch target's handler is
-        # not installed it raises, and after a successful sync
-        # that has to be a plain message, not a traceback.
-        def raiser(target):
-            raise OSError("no application is associated")
-
-        out = io.StringIO()
-        with mock.patch.object(os, "startfile", raiser,
-                               create=True), \
-                redirect_stdout(out):
-            rc = fh_cli.cmd_launch(self._launch_args(),
-                                   self._launch_handler())
-        self.assertEqual(rc, 0)
-        self.assertIn("start the game yourself",
-                      out.getvalue())
-
-    def test_launch_uses_startfile_when_it_works(self):
-        opened = []
-        out = io.StringIO()
-        with mock.patch.object(os, "startfile", opened.append,
-                               create=True), \
-                redirect_stdout(out):
-            rc = fh_cli.cmd_launch(self._launch_args(),
-                                   self._launch_handler())
-        self.assertEqual(rc, 0)
-        self.assertEqual(opened, ["uplay://launch/1875/0"])
-        self.assertIn("launched: uplay://launch/1875/0",
-                      out.getvalue())
+            self.assertFalse(firstrun._same_recorded_path(
+                r"C:\Games\Syndicate", "C:/Games/Other"))
 
 
 if __name__ == "__main__":

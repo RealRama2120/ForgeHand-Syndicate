@@ -51,10 +51,12 @@ from pathlib import Path
 from forgeprobe.container import ContainerError, DataContainer
 from forgeprobe.forge import Forge, ForgeError
 
-from .handler import (DEFAULT_FORGE, Handler, HandlerError, Refusal,
+from .handler import (CLEANUP_NAME, DEFAULT_FORGE, Handler,
+                      HandlerError, Refusal,
                       RestoreResult, RunLock, RunLockHeldError,
                       SyncResult,
                       backup_path_for, clear_cleanup_absence,
+                      cleanup_record_damage,
                       default_data_dir, expand_sources, forge_key,
                       parse_payload_name, sha256_file)
 
@@ -538,7 +540,15 @@ class MultiForgeSync:
             release()
 
     def _sync(self, mods_dir: Path) -> SyncResult:
-        # The mods folder is part of the setup the docs
+        # A missing or damaged cleanup record is healed at
+        # the start of the sync, rebuilt from the journals,
+        # even when no forge ends up in the work list below
+        # and no per-forge sync would run to heal it. A
+        # healthy record is left untouched.
+        if cleanup_record_damage(self.data_dir) is not None \
+                or not (self.data_dir / CLEANUP_NAME).exists():
+            self._handler(DEFAULT_FORGE)._refresh_cleanup_record()
+        # The mods folder is part of the install the docs
         # describe, so a missing one is made rather than
         # treated as an empty one the user has to know to
         # create by hand.

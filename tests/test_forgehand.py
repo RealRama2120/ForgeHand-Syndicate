@@ -387,13 +387,13 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(result.ok, result.message)
         self.assertEqual(result.action, "applied")
 
-    def test_launch_command_syncs_without_launching(self):
+    def test_sync_command_syncs(self):
         from forgehand.cli import main
         self.write_mod("0001_-_ACVI_Test_A.data",
                        mod_payload({111: b"CHANGED" * 20}))
         rc = main(["--game", str(self.game), "--forge", FORGE_REL,
                    "--data-dir", str(self.tmp / "data"),
-                   "launch", "--mods", str(self.mods), "--no-launch"])
+                   "sync", "--mods", str(self.mods)])
         self.assertEqual(rc, 0)
         self.assertNotEqual(self.forge_file.read_bytes(),
                             self.original_bytes)
@@ -603,7 +603,7 @@ class MultiForgeSyncTests(unittest.TestCase):
         self.assertEqual(syncer.discover_forges(),
                          [ROOT_REL, FORGE_REL])
 
-    def test_launch_command_without_forge_syncs_every_forge(self):
+    def test_sync_command_without_forge_syncs_every_forge(self):
         from forgehand.cli import main
         self.write_mod("0001_-_ACVI_Test_A.data",
                        mod_payload({111: b"CHANGED" * 20}))
@@ -611,14 +611,14 @@ class MultiForgeSyncTests(unittest.TestCase):
                        root_mod_payload({777: b"ROOTED" * 20}))
         rc = main(["--game", str(self.game),
                    "--data-dir", str(self.data),
-                   "launch", "--mods", str(self.mods), "--no-launch"])
+                   "sync", "--mods", str(self.mods)])
         self.assertEqual(rc, 0)
         self.assertNotEqual(self.dlc_file.read_bytes(),
                             self.dlc_original)
         self.assertNotEqual(self.root_file.read_bytes(),
                             self.root_original)
 
-    def test_launch_command_with_forge_stays_single(self):
+    def test_sync_command_with_forge_stays_single(self):
         # With --forge, the sync is the old single-forge one: only
         # that forge is worked on, and every payload in the folder
         # is treated as meant for it, so a payload for another
@@ -630,7 +630,7 @@ class MultiForgeSyncTests(unittest.TestCase):
                        root_mod_payload({777: b"ROOTED" * 20}))
         rc = main(["--game", str(self.game), "--forge", FORGE_REL,
                    "--data-dir", str(self.data),
-                   "launch", "--mods", str(self.mods), "--no-launch"])
+                   "sync", "--mods", str(self.mods)])
         self.assertEqual(rc, 1)
         self.assertEqual(self.dlc_file.read_bytes(),
                          self.dlc_original)
@@ -641,7 +641,7 @@ class MultiForgeSyncTests(unittest.TestCase):
         (self.mods / "0001_-_ACVI_Root_A.data").unlink()
         rc = main(["--game", str(self.game), "--forge", FORGE_REL,
                    "--data-dir", str(self.data),
-                   "launch", "--mods", str(self.mods), "--no-launch"])
+                   "sync", "--mods", str(self.mods)])
         self.assertEqual(rc, 0)
         self.assertNotEqual(self.dlc_file.read_bytes(),
                             self.dlc_original)
@@ -698,11 +698,17 @@ class DataDirTests(unittest.TestCase):
         self.assertEqual(handler.data_dir, new)
         self.assertTrue(legacy.exists())
 
-    def test_legacy_folder_holding_the_program_stays(self):
+    def test_merged_legacy_folder_keeps_the_program_and_adopts_its_state(self):
         # The Vortex collision: the old data folder is also
         # the deployed program folder. Renaming it would move
-        # the program, so the new folder is used instead and
-        # the old one is left exactly as it is.
+        # the program, so the folder itself is not renamed and
+        # the program files stay in it. The handler state in
+        # it is another matter: the journal here stands for
+        # the journals, backups, Mods contents and cleanup
+        # record, and that state is adopted into the new
+        # folder. Leaving it behind would orphan the vanilla
+        # backups, and the next apply could back up a built
+        # forge as the vanilla original.
         legacy = self.game / "ForgeHand"
         legacy.mkdir()
         (legacy / "forgehand.exe").write_bytes(b"program")
@@ -711,7 +717,10 @@ class DataDirTests(unittest.TestCase):
         self.assertEqual(handler.data_dir,
                          self.game / "ForgeHandData")
         self.assertTrue((legacy / "forgehand.exe").exists())
-        self.assertTrue((legacy / "journal.json").exists())
+        self.assertFalse((legacy / "journal.json").exists())
+        self.assertEqual(
+            (handler.data_dir / "journal.json").read_bytes(),
+            b"{}")
 
 
 class ForgeIdentityTests(unittest.TestCase):

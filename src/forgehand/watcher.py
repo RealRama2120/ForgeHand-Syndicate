@@ -2,10 +2,11 @@
 shipped program.
 
 ForgeHand does not run an always-on watcher. The shipped
-program syncs the mods folder at launch time, when the game
-is started through its desktop shortcut, and does nothing in
-between; nothing in the command line or the generated
-launcher imports this module. It is kept in the tree only as
+program syncs the mods folder at launch time: the dxgi.dll
+in the game folder runs the sync however the game is
+launched, and ForgeHand does nothing in
+between; nothing in the command line imports this module.
+It is kept in the tree only as
 a small self contained building block, and its tests pin the
 handler calls it would make if something drove it.
 

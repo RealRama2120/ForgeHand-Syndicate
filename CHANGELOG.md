@@ -2,23 +2,23 @@
 
 ## 2.0.0
 
-The launch trigger changes completely. ForgeHand now ships a small dxgi.dll that sits in the game folder, and the shortcut wiring and the launcher script from earlier versions are gone. Setup, migration, and removal change to match. No change to how mods are built or merged.
+The launch trigger changes completely, and setup is gone. ForgeHand now ships a small dxgi.dll. Install is putting that file and the forgehand folder into the game folder, by hand or by a Vortex deploy, and launching the game. The handler readies itself on the first launch. No change to how mods are built or merged.
 
 ### The DLL trigger
 
-- The package now contains dxgi.dll next to the forgehand folder. Setup puts it in the game folder, beside the game program. Windows loads it when the game starts, however the game is started: the desktop shortcut, Ubisoft Connect, and Epic all sync now. The limit from earlier versions, that launching inside Ubisoft Connect or Epic never synced, is gone.
+- The package contains dxgi.dll next to the forgehand folder. Put both in the game folder. Windows loads the DLL when the game starts, however the game is started: the desktop shortcut, Ubisoft Connect, and Epic all sync now. The limit from earlier versions, that launching inside Ubisoft Connect or Epic never synced, is gone.
 - On the first launch call, the DLL runs the handler's sync once and waits for it. A sync that fails stops the launch before the game continues, with the reason in the log and a message naming the log file. A sync that finds another sync already running stands down and the game starts.
-- Setup never reads, wires, or creates a desktop shortcut, and never touches the desktop. It copies the program folder and the DLL into the game folder, or verifies them in place when they are already deployed there, which is the Vortex case.
-- If a dxgi.dll is already in the game folder and is not ForgeHand's, setup stops and changes nothing. ForgeHand never replaces another tool's DLL, and its own DLL is identified by a marker in the file and by its recorded hash, never by its presence alone.
+- There is no setup command and no setup step. On the first launch, the handler finds no setup record and readies itself from its own location in the game folder: it checks the game folder is a Syndicate install, verifies the dxgi.dll in the game folder is ForgeHand's, and writes the same config and cleanup record the old setup wrote. Nothing is copied, nothing is installed, and the user is not asked anything.
+- ForgeHand's DLL is identified by a marker in the file and by its recorded hash, never by its presence alone. A dxgi.dll that is not ForgeHand's is never replaced.
 
 ### Migration from 1.x
 
-- Setup detects an install from an earlier version and undoes its wiring first: the original desktop shortcut goes back byte for byte from the kept copy, checked by hash, and the launcher script in the game folder is deleted. Only then is the DLL installed. If the shortcut cannot be put back, setup stops with the reason and nothing is half-migrated.
+- On the first launch, the handler spots an install from an earlier version and undoes its wiring first: the original desktop shortcut goes back byte for byte from the kept copy, checked by hash, and the launcher script in the game folder is deleted. If the shortcut cannot be put back, the launch stops with the reason and nothing is half-migrated.
 
 ### Removal
 
-- Uninstall puts the vanilla forges back first, with the same hash checks as before, then removes the DLL (only when its hash matches the recorded one; a different DLL is left in place and the message says so) and ForgeHand's state. The user's payload files in the Mods folder are never deleted.
-- The delete-the-program removal still works, now run by the DLL itself: the first launch with the program missing puts the forges back and keeps the safety net; the second launch removes ForgeHand's own state and renames the DLL to dxgi.dll.forgehand-disabled, which can be deleted by hand. A forge that matches neither the recorded original nor the recorded build is skipped, its backup is kept, the removal does not complete, and the note in the game folder says why. State the removal cannot account for is never deleted.
+- Uninstall puts the vanilla forges back first, with the same hash checks as before, then removes the DLL (only when its hash matches the recorded one; a different DLL is left in place and the message says so) and ForgeHand's state. Run it from the forgehand folder in the game folder: forgehand.exe uninstall. The user's payload files in the Mods folder are never deleted.
+- The delete-the-program removal still works, now run by the DLL itself: delete the forgehand folder from the game folder and launch the game twice. The first launch puts the forges back and keeps the safety net; the second launch removes ForgeHand's own state and renames the DLL to dxgi.dll.forgehand-disabled, which can be deleted by hand. A forge that matches neither the recorded original nor the recorded build is skipped, its backup is kept, the removal does not complete, and the note in the game folder says why. State the removal cannot account for is never deleted.
 
 ## 1.3.0
 

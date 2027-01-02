@@ -1010,8 +1010,7 @@ class RestoreCommandTests(MultiGuardCase):
                        mod_payload({111: b"CHANGED" * 20}))
         self.write_mod(ROOT_MOD_NAME,
                        root_mod_payload({777: b"ROOTED" * 20}))
-        rc = self.run_cli("launch", "--mods", str(self.mods),
-                          "--no-launch")
+        rc = self.run_cli("sync", "--mods", str(self.mods))
         self.assertEqual(rc, 0)
         self.assertNotEqual(self.dlc_file.read_bytes(),
                             self.dlc_original)
@@ -1094,14 +1093,16 @@ class RunLockRaceInjectionTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         lock = RunLock(tmp)
         stale = time.time() - LOCK_STALE_SECONDS - 60
-        lock.path.write_text(f"{stale}\n", encoding="ascii")
+        lock.path.write_text(f"{stale}\n", encoding="ascii",
+                             newline="")
         racer_stamp = time.time()
         real_remove = RunLock._remove_lock_file
 
         def remove_then_race(self_lock):
             real_remove(self_lock)
             self_lock.path.write_text(f"{racer_stamp}\n",
-                                      encoding="ascii")
+                                      encoding="ascii",
+                                      newline="")
 
         with mock.patch.object(RunLock, "_remove_lock_file",
                                remove_then_race):

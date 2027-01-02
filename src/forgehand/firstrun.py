@@ -1,53 +1,56 @@
-"""First run setup: install ForgeHand into the game folder.
+"""Install record and first launch bootstrap.
 
-Setup does three things:
+ForgeHand has no setup step. Installing it is placing two
+things in the game folder by hand (or by a Vortex deploy):
+the package's dxgi.dll, and the forgehand program folder
+next to it. From then on, the game's own loading of
+dxgi.dll at each launch runs the handler in sync-only mode
+first (see the sync command in cli.py), and the game only
+starts when the sync succeeds.
 
-- It copies the ForgeHand program folder from the package the
-  user unzipped into the game folder (as <game folder>/forgehand),
-  unless setup is already running from that folder, which is the
-  Vortex deploy case: then the files are verified in place
-  instead of copied.
-- It installs the package's dxgi.dll into the game folder. From
-  then on, the game's own loading of dxgi.dll at each launch
-  runs the handler in sync-only mode first (see the sync
-  command in cli.py), and the game only starts when the sync
-  succeeds. No shortcut is read, wired, or created, and the
-  desktop is not touched.
-- It writes a small config file next to the program recording
-  the game folder, the data folder, the installed DLL and its
-  SHA-256, and the program folder, so later commands can find
-  the game without --game.
+On that first launch there is no install record yet, so the
+handler bootstraps from its own location: when the program
+is running from the forgehand folder inside the game folder
+and the dxgi.dll in the game folder is ForgeHand's, it
+writes the install record (a small config file next to the
+program recording the game folder, the data folder, the
+DLL and its SHA-256, and the program folder, so later
+commands can find the game without --game) and its half of
+the cleanup record in the data folder. The bootstrap copies
+nothing and installs nothing: the files are already in
+place, and it only records them.
 
 A dxgi.dll that is already in the game folder and is not
-ForgeHand's is never replaced: setup stops and says so. The
-recorded DLL hash is what tells ForgeHand's DLL apart from a
-foreign one, at setup, at unsetup, and at uninstall.
+ForgeHand's is never claimed: the bootstrap stops and says
+so. ForgeHand's DLL is told apart from a foreign one by the
+marker the DLL binary carries, or by a hash an existing
+record already names; the mere presence of a file named
+dxgi.dll proves nothing.
 
 Migration from a 1.x install: versions 1.x wired the game's
 desktop shortcut at a launcher script (ForgeHandLaunch.vbs)
-in the game folder. When setup finds a 1.x install (a version
-1 or 2 config record, the launcher file in the game folder,
-or a cleanup record carrying shortcut fields), it undoes that
-wiring first: the game's original shortcut goes back byte for
-byte from the copy setup kept in the data folder, checked by
-hash, and the launcher file is deleted. Only then does the
-DLL install proceed. If the shortcut cannot be put back,
-setup stops and says why, with nothing half migrated.
+in the game folder. When the bootstrap finds a 1.x install
+(a version 1 or 2 config record, the launcher file in the
+game folder, or a cleanup record carrying shortcut fields),
+it undoes that wiring first: the game's original shortcut
+goes back byte for byte from the copy the 1.x install kept
+in the data folder, checked by hash, and the launcher file
+is deleted. Only then is the record written. If the
+shortcut cannot be put back, the bootstrap stops and says
+why, with nothing half migrated and no record written.
 
-Unsetup is the tidy undo while the program is still
+The removal undo (remove_setup, used by uninstall in
+cli.py) is the tidy undo while the program is still
 installed: it undoes any 1.x wiring still present, removes
-ForgeHand's dxgi.dll (only when its hash matches the recorded
-one; a foreign or changed DLL is left in place and the
-message says so), and removes the config file. The forges,
-the backups, and the rest of the data folder are not touched.
-Uninstall (in cli.py) restores the forges first, then runs
-this same undo, then removes ForgeHand's own state files and,
-when the program is running from outside the game folder, the
-installed program folder.
-
-Running setup again with the same settings refreshes the
-installed files and is fine. Running it with different
-settings is refused until the old setup has been removed.
+ForgeHand's dxgi.dll (when the DLL marker says it is
+ForgeHand's, or its hash matches the recorded one; a file
+with neither is left in place and
+the message says so), and removes the config file. The
+forges, the backups, and the rest of the data folder are
+not touched. Uninstall (in cli.py) restores the forges
+first, then runs this same undo, then removes ForgeHand's
+own state files and, when the program is running from
+outside the game folder, the installed program folder.
 """
 from __future__ import annotations
 
@@ -61,16 +64,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .handler import (CLEANUP_NAME, CLEANUP_RECORD_VERSION,
-                      DEFAULT_FORGE, clear_cleanup_absence,
+                      DEFAULT_FORGE, Handler, _replace_with_retry,
+                      clear_cleanup_absence,
                       clear_readonly, default_data_dir,
                       read_cleanup_record, sha256_file,
                       write_cleanup_record)
 
 CONFIG_NAME = "forgehand.json"
 CONFIG_VERSION = 3
-# The record versions setup can still read: 1 and 2 are the
-# 1.x shortcut wiring records, kept readable for migration
-# and uninstall; 3 is the DLL install record.
+# The record versions that can still be read: 1 and 2 are
+# the 1.x shortcut wiring records, kept readable for
+# migration and uninstall; 3 is the DLL install record.
 LEGACY_CONFIG_VERSIONS = (1, 2)
 GAME_SHORTCUT_STEM = "Assassin's Creed Syndicate"
 LAUNCHER_NAME = "ForgeHandLaunch.vbs"
@@ -97,13 +101,14 @@ PROGRAM_FOLDER_NAME = "forgehand"
 # sync exit 3: another sync is already in progress, so the
 # sync stood down and the game may still start.
 SYNC_CONTRACT_VERSION = 2
-# Setup keeps a byte for byte copy of the game's shortcut,
+# A 1.x install kept a byte for byte copy of the game's shortcut,
 # under this name, in the data folder (1.x installs did; the
 # migration restore copies it back). The name is kept so a
 # 1.x record's copy is found where the 1.x setup put it.
 SHORTCUT_COPY_PREFIX = "shortcut-original"
-# The version 1.0 setup created a shortcut with this name; the
-# migration path and unsetup still know how to remove it.
+# Version 1.0 created a shortcut with this name; the
+# migration path and the removal undo still know how to
+# remove it.
 OLD_SHORTCUT_FILE = "Assassin's Creed Syndicate (ForgeHand).lnk"
 
 
@@ -269,101 +274,7 @@ def public_desktop_dir():
     return None
 
 
-# ---------- finding the game folder ----------
-
-# The Ubisoft Connect product number for Syndicate; its
-# registry key under the launcher's installs holds the
-# install folder.
-UBISOFT_INSTALLS_KEY = (
-    r"SOFTWARE\Ubisoft\Launcher\Installs\1875")
-
-
-def _epic_manifest_dir():
-    """The folder the Epic launcher keeps its install
-    manifests in, or None when it cannot be named.
-
-    A platform seam, like _desktop_from_registry: the tests
-    stand in for the callers of this function, because the
-    real folder only exists on a Windows machine with the
-    Epic launcher on it."""
-    if sys.platform != "win32":
-        return None
-    root = os.environ.get("ProgramData")
-    if not root:
-        return None
-    return Path(root) / "Epic" / "EpicGamesLauncher" \
-        / "Data" / "Manifests"
-
-
-def _epic_install_candidates() -> list:
-    """Install folders named by the Epic launcher's
-    manifests, one per installed game.
-
-    Every game the launcher manages has a manifest file
-    holding its install location. Which of them is
-    Syndicate is for the check in detect_game_folders to
-    say; this only collects. A manifest that cannot be read
-    is skipped. Platform seam: the tests replace this
-    function with a stand-in.
-    """
-    folder = _epic_manifest_dir()
-    if folder is None or not folder.is_dir():
-        return []
-    found = []
-    for item in sorted(folder.glob("*.item")):
-        try:
-            data = json.loads(
-                item.read_bytes().decode("utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(data, dict):
-            location = data.get("InstallLocation")
-            if isinstance(location, str) and location:
-                found.append(location)
-    return found
-
-
-def _ubisoft_install_candidates() -> list:
-    """The install folder Ubisoft Connect recorded for
-    Syndicate, from the registry, or an empty list.
-
-    The launcher keeps one key per installed product; 1875
-    is Syndicate. Both registry views are asked: the
-    launcher has shipped as a 32 bit program, and on a
-    64 bit system its key can sit in the WOW6432Node view
-    instead of the native one. Platform seam, like
-    _desktop_from_registry: any failure answers an empty
-    list.
-    """
-    if sys.platform != "win32":
-        return []
-    try:
-        import winreg
-    except ImportError:
-        return []
-    found = []
-    for access in (winreg.KEY_READ,
-                   winreg.KEY_READ | winreg.KEY_WOW64_32KEY):
-        key = None
-        try:
-            key = winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                UBISOFT_INSTALLS_KEY, 0, access)
-            value, _kind = winreg.QueryValueEx(
-                key, "InstallDir")
-        except OSError:
-            continue
-        finally:
-            if key is not None:
-                try:
-                    winreg.CloseKey(key)
-                except OSError:
-                    pass
-        if isinstance(value, str) and value \
-                and value not in found:
-            found.append(value)
-    return found
-
+# ---------- the game folder ----------
 
 def _looks_like_syndicate(folder) -> bool:
     """Whether a folder holds a Syndicate install: the game
@@ -376,28 +287,6 @@ def _looks_like_syndicate(folder) -> bool:
         or (folder / DEFAULT_FORGE).is_file()
 
 
-def detect_game_folders() -> list:
-    """The verified Syndicate install folders on this
-    computer, as Paths.
-
-    Candidates come from the Epic launcher's manifests and
-    from Ubisoft Connect's registry entry, in that order.
-    Each one is verified before it is counted (see
-    _looks_like_syndicate), and a folder two sources name is
-    counted once. An empty list means neither source named
-    a folder that checks out.
-    """
-    found = []
-    for candidate in (_epic_install_candidates()
-                      + _ubisoft_install_candidates()):
-        if any(_same_recorded_path(str(folder), candidate)
-               for folder in found):
-            continue
-        if _looks_like_syndicate(candidate):
-            found.append(Path(candidate))
-    return found
-
-
 # ---------- config ----------
 
 def config_path(base_dir) -> Path:
@@ -405,7 +294,7 @@ def config_path(base_dir) -> Path:
 
 
 def read_config(base_dir):
-    """Return the recorded setup as a dict, or None when there
+    """Return the recorded install as a dict, or None when there
     is no config. A config that cannot be read, or that records
     no game folder, is damaged and raises SetupError.
 
@@ -455,7 +344,7 @@ def write_config(base_dir, config) -> None:
     # handler's writers do.
     if path.exists():
         clear_readonly(path)
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
 
 
 # ---------- the cleanup record in the data folder ----------
@@ -477,7 +366,7 @@ _LEGACY_RECORD_FIELDS = (
 
 
 def _write_cleanup_record(game_dir, data_dir, config) -> Path:
-    """Write setup's half of the cleanup record.
+    """Write the install half of the cleanup record.
 
     The record lives in the data folder so it survives the
     program folder being deleted, which is the whole point:
@@ -487,8 +376,8 @@ def _write_cleanup_record(game_dir, data_dir, config) -> Path:
     the vanilla and applied hashes). The forge list in it
     belongs to the handler, which rebuilds it from the
     journals on every journal write; whatever is already
-    recorded here is carried through untouched. Setup records
-    the install itself (the game and data folders, the
+    recorded here is carried through untouched. The
+    bootstrap records the install itself (the game and data folders, the
     program folder, and the installed DLL with its hash),
     and drops the shortcut fields a 1.x record carried: a
     migrated install has no wired shortcut left to describe.
@@ -511,10 +400,111 @@ def _write_cleanup_record(game_dir, data_dir, config) -> Path:
     if not isinstance(record.get("forges"), list):
         record["forges"] = []
     write_cleanup_record(data_path, record)
-    # Setup is running, so the program is here: any absence
+    # The bootstrap is running, so the program is here:
+    # any absence
     # the DLL marked belongs to a stretch that has ended.
     clear_cleanup_absence(data_path)
     return data_path / CLEANUP_NAME
+
+
+def ensure_cleanup_install_fields(game_dir, data_dir,
+                                  config) -> bool:
+    """Restore the cleanup record's install fields from the
+    config, when they are missing.
+
+    The handler rebuilds the record's forge list from the
+    journals, but it never writes the install fields
+    (program_dir, dll, dll_sha256): those belong to the
+    install record. When a run died between the bootstrap's
+    config write and its cleanup record write, or a damaged
+    record was rebuilt without them, this puts them back
+    through the same writer the bootstrap uses, which
+    carries the record's forge list through untouched.
+    Returns True when the record was rewritten.
+    """
+    data_path = _data_path(
+        game_dir, data_dir or config.get("data_dir"))
+    record = read_cleanup_record(data_path)
+    if record is not None \
+            and record.get("program_dir") \
+            and record.get("dll") \
+            and record.get("dll_sha256"):
+        return False
+    _write_cleanup_record(game_dir, str(data_path), config)
+    return True
+
+
+def restamp_for_moved_game(game_dir, data_dir=None,
+                           base_dir=None) -> bool:
+    """Restamp the records for a game folder that was moved.
+
+    The game folder, the program folder, the data folder and
+    the DLL can all be moved together (a library move in the
+    store client does exactly that). The DLL then derives the
+    new folder and the sync arrives with it named, but the
+    config and the cleanup record still point at the old
+    folder, and the cleanup record's forge entries name game
+    files under the old folder, which the DLL's own record
+    check rejects. When the program is in place in the named
+    folder and the recorded game folder differs from it, this
+    rewrites both records for the new folder before the sync
+    runs: the config's game, program and DLL paths, with the
+    DLL hash recomputed from the DLL in place, and the
+    cleanup record rebuilt (its forge entries rebuilt from
+    the journals, so every game file sits under the new
+    folder, and its install fields taken from the restamped
+    config). No migration runs and no DLL check is bypassed:
+    the DLL in place must carry ForgeHand's marker or match
+    the recorded hash, and anything else stops with the
+    foreign DLL message. Returns True when a restamp was
+    done, False when there was nothing to restamp.
+    """
+    base = Path(base_dir) if base_dir else program_dir()
+    game_dir = Path(game_dir)
+    try:
+        config = read_config(base)
+    except SetupError:
+        return False
+    if config is None \
+            or config.get("version") in LEGACY_CONFIG_VERSIONS:
+        return False
+    if _same_recorded_path(config.get("game_dir"),
+                           str(game_dir)):
+        return False
+    if not _program_in_place(base, game_dir):
+        return False
+    dll_path = game_dir / DLL_NAME
+    recorded_hash = config.get("dll_sha256")
+    if not dll_path.is_file() \
+            or (not _dll_is_forgehand(dll_path)
+                and not (recorded_hash
+                         and sha256_file(dll_path)
+                         == recorded_hash)):
+        raise SetupError(_foreign_dll_message(dll_path))
+    installed = game_dir / PROGRAM_FOLDER_NAME
+    new_config = dict(config)
+    new_config["game_dir"] = str(game_dir)
+    new_config["program_dir"] = str(installed)
+    new_config["dll"] = str(dll_path)
+    new_config["dll_sha256"] = sha256_file(dll_path)
+    write_config(base, new_config)
+    if not _same_recorded_path(str(installed), str(base)):
+        write_config(installed, new_config)
+    data_path = _data_path(
+        game_dir, data_dir or config.get("data_dir"))
+    # The forge list is rebuilt from the journals below, so
+    # the old folder's entries are cleared first: carrying
+    # them through would leave game files under the old
+    # folder in the record for any forge whose journal is
+    # gone or damaged.
+    existing = read_cleanup_record(data_path)
+    if existing is not None:
+        existing["forges"] = []
+        write_cleanup_record(data_path, existing)
+    _write_cleanup_record(game_dir, str(data_path), new_config)
+    Handler(game_dir, DEFAULT_FORGE,
+            data_path)._refresh_cleanup_record()
+    return True
 
 
 # ---------- reading and editing shortcuts (the platform seam) ----------
@@ -522,7 +512,7 @@ def _write_cleanup_record(game_dir, data_dir, config) -> Path:
 # A 2.0 install never reads or changes a shortcut. These
 # seams are kept for one job: the 1.x migration, which has
 # to read the kept copy of the game's original shortcut and
-# recognize the wired shortcut setup left behind.
+# recognize the wired shortcut a 1.x install left behind.
 
 def _vbs_string(text: str) -> str:
     """Quote a string for a VBScript script: wrap it in double
@@ -884,8 +874,8 @@ def _shortcut_still_wired(shortcut_path) -> bool:
     except SetupError:
         return True
     return props.get("target", "").lower().endswith(
-        "wscript.exe") and LAUNCHER_NAME in props.get(
-            "arguments", "")
+        "wscript.exe") and LAUNCHER_NAME.lower() in props.get(
+            "arguments", "").lower()
 
 
 def _remove_old_shortcut(base, desktop, config):
@@ -904,7 +894,7 @@ def _remove_old_shortcut(base, desktop, config):
         link_path.unlink()
 
 
-# ---------- path comparisons and the temp folder guard ----------
+# ---------- path comparisons ----------
 
 def _same_recorded_path(recorded, current) -> bool:
     """Whether a path written into the config and a path given
@@ -914,8 +904,8 @@ def _same_recorded_path(recorded, current) -> bool:
     trailing slash, so the same folder typed two ways still
     matches. On Windows it also folds letter case: folders
     there are not case sensitive, and a game path the user
-    types in a different case than the one setup recorded is
-    the same folder, not a different setup to refuse. Off
+    types in a different case than the one the record
+    holds is the same folder, not a different install. Off
     Windows, case stays significant, as it is on those
     filesystems.
     """
@@ -929,88 +919,28 @@ def _same_recorded_path(recorded, current) -> bool:
     return norm(recorded) == norm(current)
 
 
-def _same_settings(existing, game_dir, forge_relpath, data_dir):
-    return (_same_recorded_path(existing.get("game_dir"),
-                                str(game_dir))
-            and existing.get("forge") == forge_relpath
-            and _same_recorded_path(
-                existing.get("data_dir"),
-                str(data_dir) if data_dir else None))
-
-
-def _temp_folder_roots():
-    """The folders that count as temporary for the
-    run-from-zip guard: the configured system temp folder,
-    and the current user's own temp folder under their
-    profile."""
-    return [Path(tempfile.gettempdir()),
-            Path.home() / "AppData" / "Local" / "Temp"]
-
-
-def _program_in_temp_folder(base) -> bool:
-    """Whether the program folder sits inside a Windows temp
-    folder.
-
-    Running the program from inside the downloaded zip,
-    without extracting it, is the common way to land there:
-    Explorer extracts the program to a temp folder and runs
-    it from there. Windows cleans temp folders out, so a
-    setup recorded from one points at a program that is
-    about to disappear. Setup refuses instead (see
-    _setup_first_run). Windows only: the frozen program ships
-    for Windows, and the temp locations named here are
-    Windows ones.
-    """
-    if sys.platform != "win32":
-        return False
-    base = Path(base)
-    for root in _temp_folder_roots():
-        if base == root or root in base.parents:
-            return True
-    home = Path.home()
-    if (base == home or home in base.parents) and any(
-            part.casefold() == "temp" for part in base.parts):
-        return True
-    return False
-
-
 def _permission_message(error) -> str:
-    """A plain words explanation for a setup write Windows
-    refused, instead of the raw system error: what was being
-    written, and the likely cause a user can act on."""
+    """A plain words explanation for a write Windows refused,
+    instead of the raw system error: what ForgeHand needs to
+    write, and the likely cause a user can act on."""
     where = ""
     if getattr(error, "filename", None):
         where = f" (the file was {error.filename})"
     return (
         "ForgeHand was not allowed to write a file it needs"
-        f"{where}. This usually means a folder ForgeHand "
-        "needs is protected by Windows: the program folder, "
-        "when the program was put somewhere protected like "
-        "Program Files, or the game folder itself. Move the "
-        "ForgeHand program folder somewhere you can write "
-        "to, such as your documents folder, and run setup "
-        "again; if the game folder is the protected one, "
-        "setup needs to run as a user who can write to it")
+        f"{where}. ForgeHand needs to write into the game "
+        "folder: its record next to the program, and its "
+        "data folder (ForgeHandData) inside the game folder. "
+        "The game folder looks read only for your account, "
+        "or protected by Windows. Check the game folder's "
+        "permissions, or install the game somewhere your "
+        "account can write to, then launch the game again")
 
 
-# ---------- the package: program folder and dxgi.dll ----------
-
-def package_dll_path(base_dir) -> Path:
-    """The dxgi.dll that ships in the package, given the
-    program folder setup is running from.
-
-    The release zip holds the forgehand folder and dxgi.dll
-    side by side at its root, so the DLL sits one level up
-    from the program folder. On the Vortex route the program
-    folder is <game folder>/forgehand, so the package DLL is
-    the game folder's dxgi.dll itself: the file setup is
-    being asked to install is already in place.
-    """
-    return Path(base_dir).parent / DLL_NAME
-
+# ---------- the program folder and dxgi.dll ----------
 
 def _program_in_place(base, game_dir) -> bool:
-    """Whether setup is running from the program folder
+    """Whether the program is running from the folder
     inside the game folder (the Vortex deploy case, or a
     user running the installed copy by hand). The files are
     then verified in place instead of copied."""
@@ -1019,9 +949,9 @@ def _program_in_place(base, game_dir) -> bool:
 
 
 def _recorded_dll_hash(game_dir, data_dir, base):
-    """The SHA-256 of the dxgi.dll a previous setup installed,
-    from wherever a record of it survives: the config next to
-    the program setup is running from, the config in the
+    """The SHA-256 of the dxgi.dll a previous install
+    recorded, from wherever a record of it survives: the
+    config next to the program, the config in the
     installed program folder, or the cleanup record in the
     data folder. None when no record names one. This hash is
     what tells ForgeHand's DLL apart from a foreign one."""
@@ -1063,108 +993,41 @@ def _foreign_dll_message(dest) -> str:
     return (
         f"another {DLL_NAME} is already in the game folder "
         f"({dest}), and ForgeHand will not replace it: it is "
-        "not the DLL ForgeHand installed. If that file is a "
-        "mod or a tool you use, ForgeHand cannot be set up "
-        "alongside it. If you set ForgeHand up before and "
-        "another tool has put its own dxgi.dll in the game "
-        "folder since, that is the file setup is seeing. "
-        "Move or remove it yourself and run "
-        "setup again if you want ForgeHand installed. "
-        "Nothing was changed")
-
-
-def _check_dll_installable(src_dll, dest_dll, recorded_hash,
-                           in_place) -> None:
-    """The foreign DLL guard, checked before setup changes
-    anything: a dxgi.dll already in the game folder is
-    ForgeHand's only when its hash matches the one a setup
-    record holds. Anything else is foreign, including a file
-    that happens to match the package's bytes on a first
-    install: no record ever named it, so setup will not claim
-    it, and a later removal could not tell it apart from a
-    stranger's file either.
-
-    The in-place route is the one exception, and it does not
-    run on presence: there the file in the game folder is the
-    package DLL itself (Vortex deployed it), so it is
-    identified positively, by the marker the DLL binary
-    carries, or by the recorded hash. A game folder dxgi.dll
-    with neither (ReShade's, say, sitting where a Vortex
-    deploy of some other mod left the forgehand folder) is
-    foreign on this route too, and setup refuses it the
-    same way."""
-    if not dest_dll.exists():
-        return
-    if recorded_hash and sha256_file(dest_dll) == recorded_hash:
-        return
-    if in_place and _dll_is_forgehand(dest_dll):
-        return
-    raise SetupError(_foreign_dll_message(dest_dll))
-
-
-def _install_program(base, game_dir) -> Path:
-    """Put the program folder in the game folder and return
-    where it lives. When setup already runs from that folder,
-    the files are verified in place and nothing is copied."""
-    target = Path(game_dir) / PROGRAM_FOLDER_NAME
-    if _program_in_place(base, game_dir):
-        if not Path(base).is_dir():
-            raise SetupError(
-                f"the program folder is not there: {base}")
-        return target
-    target.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(base, target, dirs_exist_ok=True)
-    return target
-
-
-def _install_dll(src_dll, dest_dll, recorded_hash) -> str:
-    """Install the package's dxgi.dll into the game folder and
-    return its SHA-256. The foreign guard runs again here,
-    at the moment of the write: a DLL that is not ForgeHand's
-    is never overwritten. The write goes through a temp file
-    next to the destination and a replace, so a setup stopped
-    halfway leaves the old DLL or the whole new one."""
-    if _same_recorded_path(str(src_dll), str(dest_dll)):
-        # The in-place route: the file is only ForgeHand's
-        # when the marker says so (or a record's hash already
-        # did, checked by the caller before anything changed).
-        if not _dll_is_forgehand(dest_dll) \
-                and not (recorded_hash
-                         and sha256_file(dest_dll)
-                         == recorded_hash):
-            raise SetupError(_foreign_dll_message(dest_dll))
-        return sha256_file(dest_dll)
-    _check_dll_installable(src_dll, dest_dll, recorded_hash,
-                           in_place=False)
-    tmp = dest_dll.with_name(dest_dll.name + ".tmp")
-    if tmp.exists():
-        clear_readonly(tmp)
-    shutil.copyfile(src_dll, tmp)
-    if dest_dll.exists():
-        clear_readonly(dest_dll)
-    os.replace(tmp, dest_dll)
-    return sha256_file(dest_dll)
+        "not ForgeHand's DLL. If that file is a mod or a "
+        "tool you use, ForgeHand cannot work alongside it. "
+        "Move or remove it yourself if you want ForgeHand "
+        "installed. Nothing was changed")
 
 
 def _remove_our_dll(dll_path, recorded_hash):
     """Remove a dxgi.dll, but only when it is ForgeHand's.
 
     Returns "removed", "absent", or a plain words reason the
-    DLL was left in place. A DLL whose hash does not match
-    the recorded one may be a foreign file that took its
-    place, or ForgeHand's file changed by something else;
-    either way it is not ForgeHand's to delete."""
+    DLL was left in place. A DLL carrying ForgeHand's marker
+    is ForgeHand's whatever hash it has: a newer ForgeHand
+    DLL swapped in by an upgrade or a redeploy no longer
+    matches the recorded hash, and refusing it would make
+    uninstall a dead end for ForgeHand's own file. The
+    refusal is kept for a file with neither the marker nor
+    the recorded hash: that one may be a foreign file that
+    took the DLL's place, and it is not ForgeHand's to
+    delete."""
     dll_path = Path(dll_path)
     if not dll_path.exists():
         return "absent"
+    if _dll_is_forgehand(dll_path):
+        clear_readonly(dll_path)
+        dll_path.unlink()
+        return "removed"
     if not recorded_hash:
         return (f"the {DLL_NAME} in the game folder was left "
-                "in place: no setup record names its hash, so "
+                "in place: no install record names its hash, so "
                 "ForgeHand cannot tell that it is its own")
     if sha256_file(dll_path) != recorded_hash:
         return (f"the {DLL_NAME} in the game folder was left "
-                "in place: it does not match the DLL setup "
-                "installed, so it may not be ForgeHand's")
+                "in place: it does not match the DLL the "
+                "install record names, so it may not be "
+                "ForgeHand's")
     clear_readonly(dll_path)
     dll_path.unlink()
     return "removed"
@@ -1175,7 +1038,8 @@ def _remove_disabled_dll(game_dir):
     DLL renames itself to when it disables itself at the
     second removal stage. The file is ForgeHand's own DLL
     under a name nothing loads, so it is inert leftover;
-    setup and the undo paths may delete it, but only when
+    the bootstrap and the undo paths may delete it,
+    but only when
     the DLL marker says the file is ForgeHand's, the same
     positive identification every other DLL route uses: a
     same named file without the marker is not ForgeHand's
@@ -1301,7 +1165,7 @@ def _restore_original_shortcut(record, desktop, copy_path):
         if wired_path.exists():
             if not _shortcut_still_wired(wired_path):
                 return ("the shortcut now on the desktop is "
-                        "not the one ForgeHand set up, so it "
+                        "not the one ForgeHand wired, so it "
                         "was left as it is")
             if not copy_ok:
                 raise SetupError(
@@ -1311,7 +1175,7 @@ def _restore_original_shortcut(record, desktop, copy_path):
                     "missing, so it cannot be put back; "
                     "nothing was changed. Put the shortcut "
                     "back by hand, or find the kept copy, and "
-                    "run setup again")
+                    "launch the game again")
             if original_path.exists() \
                     and sha256_file(original_path) \
                     != sha256_file(copy):
@@ -1350,7 +1214,7 @@ def _restore_original_shortcut(record, desktop, copy_path):
         return None
     if not _shortcut_still_wired(wired_path):
         return ("the shortcut now on the desktop is not the "
-                "one ForgeHand set up, so it was left as it is")
+                "one ForgeHand wired, so it was left as it is")
     if copy_ok:
         _write_verified_copy(copy, wired_path)
         return "the game's shortcut was put back the way it was"
@@ -1359,7 +1223,7 @@ def _restore_original_shortcut(record, desktop, copy_path):
         "the kept copy of the original shortcut "
         f"({copy_path}) is missing, so it cannot be put "
         "back; nothing was changed. Put the shortcut back by "
-        "hand, or find the kept copy, and run setup again")
+        "hand, or find the kept copy, and launch the game again")
 
 
 def _legacy_install_present(game_dir, data_path, config) -> bool:
@@ -1413,100 +1277,108 @@ def _undo_legacy_wiring(game_dir, data_dir, base, desktop,
     return done
 
 
-# ---------- setup ----------
+# ---------- bootstrap: the first launch record ----------
 
-def setup_first_run(game_dir, forge_relpath=DEFAULT_FORGE,
-                    data_dir=None, base_dir=None,
-                    desktop=None) -> SetupResult:
+def bootstrap_install(game_dir, forge_relpath=DEFAULT_FORGE,
+                      data_dir=None, base_dir=None,
+                      desktop=None) -> SetupResult:
+    """Record the install on the first launch, from the
+    program's own location. Internal: cli.py runs this when
+    a command arrives and no install record exists yet. It
+    copies nothing and installs nothing; the dxgi.dll and
+    the forgehand folder are already in the game folder,
+    placed there by hand or by a Vortex deploy, and this
+    only writes the record for them. Refusals come back as
+    a SetupResult that is not ok, with a plain words
+    message."""
     try:
-        return _setup_first_run(
+        return _bootstrap_install(
             Path(game_dir), forge_relpath,
             Path(data_dir) if data_dir else None,
             Path(base_dir) if base_dir else program_dir(),
-            Path(desktop) if desktop else desktop_dir())
+            Path(desktop) if desktop else None)
     except PermissionError as e:
         return SetupResult(False, _permission_message(e))
     except Exception as e:
         return SetupResult(False, str(e) or e.__class__.__name__)
 
 
-def _setup_first_run(game_dir, forge_relpath, data_dir, base,
-                     desktop):
-    if _program_in_temp_folder(base):
-        raise SetupError(
-            "ForgeHand is running from a temporary folder "
-            f"({base}), which is what happens when the "
-            "program is run from inside the downloaded zip "
-            "file without being extracted first. Windows "
-            "deletes files from temporary folders, so setup "
-            "cannot work from there: extract the zip into a "
-            "real folder, then run setup from there")
+def _bootstrap_install(game_dir, forge_relpath, data_dir, base,
+                       desktop):
     if not game_dir.is_dir():
         raise SetupError(f"the game folder is not there: {game_dir}")
+    if not _looks_like_syndicate(game_dir):
+        raise SetupError(
+            f"that folder does not look like a Syndicate "
+            f"install: {game_dir}; it holds neither the game "
+            "program (ACS.exe) nor the game forge ForgeHand "
+            "works on. Nothing was changed")
     forge_path = game_dir / Path(forge_relpath)
     if not forge_path.is_file():
         raise SetupError(
             f"the game forge is not in that folder: {forge_path}; "
-            "setup only works on a Syndicate install")
-    existing = read_config(base)
-    if existing is not None:
-        if not _same_settings(existing, game_dir, forge_relpath,
-                              data_dir):
-            raise SetupError(
-                "ForgeHand is already set up for a different game "
-                f"folder ({existing.get('game_dir')}); run "
-                "uninstall first if you want to change it")
-    data_path = _data_path(game_dir, data_dir)
-    in_place = _program_in_place(base, game_dir)
-    src_dll = package_dll_path(base)
+            "ForgeHand only works on a Syndicate install")
+    if not _program_in_place(base, game_dir):
+        raise SetupError(
+            "ForgeHand is not in place: the program has to "
+            "live in the forgehand folder inside the game "
+            f"folder ({Path(game_dir) / PROGRAM_FOLDER_NAME}), "
+            f"but it is running from {base}. Put the "
+            "forgehand folder in the game folder and launch "
+            "the game again")
     dest_dll = game_dir / DLL_NAME
-    if not src_dll.is_file():
-        if in_place:
-            raise SetupError(
-                f"the {DLL_NAME} ForgeHand needs is not in "
-                f"the game folder ({dest_dll}); the package "
-                "looks incomplete, so get a fresh copy of "
-                "the release zip and run setup from it")
+    if not dest_dll.is_file():
         raise SetupError(
-            f"the {DLL_NAME} ForgeHand needs is not next to "
-            f"the forgehand folder in the package (looked "
-            f"for {src_dll}); the package looks incomplete, "
-            "so unzip the whole release zip and run setup "
-            "from the unzipped folder")
-    if not in_place and not _dll_is_forgehand(src_dll):
-        # The file beside the program folder is taken to be
-        # ForgeHand's DLL on the package's say-so alone
-        # otherwise; the marker is the positive check that
-        # it really is the DLL this release ships.
-        raise SetupError(
-            f"the {DLL_NAME} next to the forgehand folder in "
-            "the package does not carry ForgeHand's marker, "
-            "so it does not look like ForgeHand's DLL; the "
-            "package looks incomplete or changed, so get a "
-            "fresh copy of the release zip and run setup "
-            "from it")
+            f"there is no {DLL_NAME} in the game folder "
+            f"({dest_dll}). Put the {DLL_NAME} from the "
+            "ForgeHand release in the game folder, next to "
+            "the forgehand folder, and launch the game again. "
+            "Nothing was changed")
     recorded_hash = _recorded_dll_hash(game_dir, data_dir, base)
-    # The foreign DLL guard runs before anything changes,
-    # migration included: a setup that is going to stop over
-    # a foreign DLL stops with the install exactly as it was.
-    _check_dll_installable(src_dll, dest_dll, recorded_hash,
-                           in_place)
+    if not _dll_is_forgehand(dest_dll) and not (
+            recorded_hash
+            and sha256_file(dest_dll) == recorded_hash):
+        raise SetupError(_foreign_dll_message(dest_dll))
+    existing = read_config(base)
+    data_path = _data_path(game_dir, data_dir)
     notes = []
-    if _legacy_install_present(game_dir, data_path, existing):
+    # The 1.x migration runs before any record is written:
+    # if the shortcut cannot be put back it raises here, and
+    # the install is exactly as it was, nothing half migrated
+    # and no record written for an install that did not
+    # finish readying itself.
+    migrated = _legacy_install_present(game_dir, data_path,
+                                       existing)
+    if migrated:
+        # The desktop folder is resolved only here, where a
+        # legacy install is actually present and its wiring
+        # is about to be undone: on Windows that lookup asks
+        # the shell and the registry, and a clean install
+        # must not touch it at all.
+        if desktop is None:
+            desktop = desktop_dir()
         done = _undo_legacy_wiring(game_dir, data_dir, base,
                                    desktop, existing)
         notes.append(
             "the old shortcut wiring was removed ("
             + "; ".join(done) + ")" if done else
             "the old shortcut wiring was removed")
-    installed = _install_program(base, game_dir)
-    dll_hash = _install_dll(src_dll, dest_dll, recorded_hash)
     disabled_outcome = _remove_disabled_dll(game_dir)
     if disabled_outcome is True:
         notes.append(f"a leftover {DISABLED_DLL_NAME} file "
                      "was removed")
     elif disabled_outcome:
         notes.append(disabled_outcome)
+    # The data folder structure is made here, before the
+    # sync runs, so a first time user never has to create a
+    # folder: the data folder itself, the Mods folder the
+    # docs point at, and the backup folder the handler puts
+    # vanilla forges in.
+    data_path.mkdir(parents=True, exist_ok=True)
+    (data_path / "Mods").mkdir(parents=True, exist_ok=True)
+    (data_path / "backup").mkdir(parents=True, exist_ok=True)
+    dll_hash = sha256_file(dest_dll)
+    installed = Path(game_dir) / PROGRAM_FOLDER_NAME
     config = {"version": CONFIG_VERSION,
               "game_dir": str(game_dir),
               "forge": forge_relpath,
@@ -1519,26 +1391,32 @@ def _setup_first_run(game_dir, forge_relpath, data_dir, base,
     if not _same_recorded_path(str(installed), str(base)):
         write_config(installed, config)
     _write_cleanup_record(game_dir, data_dir, config)
-    already = existing is not None \
-        and existing.get("version") == CONFIG_VERSION
-    lead = ("ForgeHand is already set up for this game "
-            "folder, and its files were refreshed"
-            if already else "ForgeHand is set up")
+    if migrated:
+        # The migration just put the game's original shortcut
+        # back, so claiming no shortcut was changed would not
+        # be true for this run; what this install itself did
+        # not do is wire one.
+        shortcut_sentence = ("Nothing was added to your "
+                             "desktop and no shortcut was "
+                             "wired")
+    else:
+        shortcut_sentence = ("Nothing was added to your "
+                             "desktop and no shortcut was "
+                             "changed")
     message = (
-        f"{lead}: the ForgeHand program is in "
+        "ForgeHand is ready: the ForgeHand program is in "
         f"{installed} and {DLL_NAME} is in the game folder. "
         "Launch the game the way you always do, from wherever "
         "you launch it, and ForgeHand syncs your mods first; "
         "if a sync fails the game does not start and the "
         "reason is in the log in the ForgeHandData folder. "
-        "Nothing was added to your desktop and no shortcut "
-        "was changed")
+        + shortcut_sentence)
     if notes:
         message += "; " + "; ".join(notes)
     return SetupResult(True, message, None)
 
 
-# ---------- unsetup ----------
+# ---------- the removal undo ----------
 
 def remove_setup(base_dir=None, desktop=None) -> SetupResult:
     try:
@@ -1553,7 +1431,7 @@ def _remove_setup(base, desktop):
     config = read_config(base)
     if config is None:
         return SetupResult(
-            True, "ForgeHand is not set up; nothing to remove")
+            True, "ForgeHand is not installed; nothing to remove")
     removed = []
     notes = []
     game_dir = Path(config["game_dir"])
@@ -1584,12 +1462,12 @@ def _remove_setup(base, desktop):
         # record) is the only thing that can ever prove a
         # later removal is deleting ForgeHand's own file.
         # Deleting the record here would strand the DLL
-        # permanently, unremovable by any later unsetup or
-        # uninstall.
+        # permanently, unremovable by any later removal
+        # or uninstall.
         dll_left = True
-        notes.append(outcome + "; the setup record was kept, "
+        notes.append(outcome + "; the install record was kept, "
                      "so the removal can be finished later: "
-                     "deal with that file, then run unsetup "
+                     "deal with that file, then run uninstall "
                      "again")
     disabled_outcome = _remove_disabled_dll(game_dir)
     if disabled_outcome is True:
@@ -1627,6 +1505,25 @@ def _remove_setup(base, desktop):
 
 # ---------- the rest of uninstall (used by cli.py) ----------
 
+def _rmtree_onexc(func, path, exc) -> None:
+    """shutil.rmtree error handler: clear the read-only flag
+    on the path that failed and retry the operation once.
+
+    On Windows a read-only file inside a tree makes the whole
+    removal fail; every other deleter in this module clears
+    the flag first, and a tree removal cannot know its files
+    in advance, so the clearing happens here, at the failure.
+    A retry that fails too raises its own error, which the
+    caller in cli.py turns into a plain words message.
+    """
+    clear_readonly(path)
+    func(path)
+
+
+def _rmtree(path) -> None:
+    shutil.rmtree(path, onexc=_rmtree_onexc)
+
+
 def remove_install_state(game_dir, data_dir=None):
     """Delete ForgeHand's own files from the data folder:
     the journals, the backups, the log, the cleanup record,
@@ -1640,7 +1537,7 @@ def remove_install_state(game_dir, data_dir=None):
         if entry.name.casefold() == "mods":
             continue
         if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry)
+            _rmtree(entry)
         else:
             clear_readonly(entry)
             entry.unlink()
@@ -1660,6 +1557,6 @@ def remove_game_program_folder(game_dir, running_base):
     if _same_recorded_path(str(running_base), str(target)):
         return False
     if target.is_dir():
-        shutil.rmtree(target)
+        _rmtree(target)
         return True
     return False

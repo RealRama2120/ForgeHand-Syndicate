@@ -1,8 +1,9 @@
 """End to end tests for the forgehand command line, driven
 through cli.main with real argument parsing against a fixture
-install: the apply command, the launch command's real launch
-step (with os.startfile faked where the cli module looks it
-up), and the usage exits.
+install: the apply command and the usage exits. (The launch
+command is gone in the zero setup design: the user launches
+the game any way and the dxgi.dll runs the sync, so there is
+no ForgeHand launch step left to test here.)
 
 The fixture forge and payloads are the synthetic ones from
 test_forgehand. Everything runs in a temporary folder."""
@@ -17,12 +18,10 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from forgehand import __version__  # noqa: E402
-from forgehand import cli as hand_cli  # noqa: E402
 from forgehand.cli import main  # noqa: E402
 from test_forgehand import build_fixture_forge, mod_payload  # noqa: E402
 
 FORGE_REL = "dlc_14/DataPC_14_dlc.forge"
-DEFAULT_TARGET = "uplay://launch/1875/0"
 
 
 class CliCase(unittest.TestCase):
@@ -80,56 +79,6 @@ class ApplyCommandTests(CliCase):
         self.assertIn("apply failed:", text)
         self.assertEqual(self.forge_file.read_bytes(),
                          self.original_bytes)
-
-
-class LaunchCommandTests(CliCase):
-    """The launch branch past the sync: cmd_launch opens the
-    launch target with os.startfile, which only exists on
-    Windows, so the tests install a fake at the seam the cli
-    module reads it through (the os module it imported)."""
-
-    def run_launch(self, fake, *extra):
-        with mock.patch.object(hand_cli.os, "startfile", fake,
-                               create=True):
-            return self.run_main(
-                [*self.base_args(), "launch",
-                 "--mods", str(self.mods), *extra])
-
-    def test_launch_opens_the_default_target(self):
-        calls = []
-        rc, text = self.run_launch(calls.append)
-        self.assertEqual(rc, 0)
-        self.assertEqual(calls, [DEFAULT_TARGET])
-        self.assertIn(f"launched: {DEFAULT_TARGET}", text)
-
-    def test_launch_syncs_before_it_launches(self):
-        self.write_mod("0001_-_ACVI_Test_A.data",
-                       mod_payload({111: b"CHANGED" * 20}))
-        calls = []
-        rc, _text = self.run_launch(calls.append)
-        self.assertEqual(rc, 0)
-        self.assertEqual(calls, [DEFAULT_TARGET])
-        self.assertNotEqual(self.forge_file.read_bytes(),
-                            self.original_bytes)
-
-    def test_launch_target_flag_reaches_startfile(self):
-        calls = []
-        rc, text = self.run_launch(
-            calls.append, "--launch-target", "custom://game/1")
-        self.assertEqual(rc, 0)
-        self.assertEqual(calls, ["custom://game/1"])
-        self.assertIn("launched: custom://game/1", text)
-
-    def test_startfile_failure_is_reported_and_still_exits_zero(self):
-        def broken(target):
-            raise OSError("no program is associated")
-
-        rc, text = self.run_launch(broken)
-        self.assertEqual(rc, 0)
-        self.assertIn(
-            f"start the game yourself ({DEFAULT_TARGET})", text)
-        self.assertIn("Windows could not open the launch target",
-                      text)
 
 
 class UsageExitTests(CliCase):
