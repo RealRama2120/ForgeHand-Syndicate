@@ -15,6 +15,16 @@ These tests need a C compiler. When none is on PATH
 they skip, the same way the sample gated tests skip
 when their environment variable is unset; on a machine
 with cc, clang or gcc they run the harness for real.
+
+They also skip on Windows. The harness is a POSIX host
+build: it links the POSIX host surface (fh_os_posix.c),
+which needs a POSIX compiler and headers. A Windows
+target compiler defines the wide character platform the
+DLL itself uses, which the POSIX surface does not
+provide, so the harness cannot build there. The Windows
+build is covered in CI by the MSVC DLL build and the
+rest of the suite; the harness runs on POSIX machines,
+including the development machine before every push.
 """
 import shutil
 import subprocess
@@ -32,6 +42,9 @@ ROOT = Path(__file__).resolve().parent.parent
 HARNESS_SCRIPT = ROOT / "tests" / "native" / "run_harness.sh"
 COMPILER = (shutil.which("cc") or shutil.which("clang")
             or shutil.which("gcc"))
+ON_WINDOWS = sys.platform == "win32"
+POSIX_SKIP = "the native harness is a POSIX host build and "\
+             "cannot build with a Windows target compiler"
 
 FORGE_REL = "dlc_14/DataPC_14_dlc.forge"
 
@@ -42,6 +55,7 @@ def run_harness_script(*args):
         capture_output=True, text=True, timeout=900)
 
 
+@unittest.skipIf(ON_WINDOWS, POSIX_SKIP)
 @unittest.skipUnless(COMPILER,
                      "no C compiler (cc, clang or gcc) on PATH")
 class NativeHarnessTests(unittest.TestCase):
@@ -53,6 +67,7 @@ class NativeHarnessTests(unittest.TestCase):
         self.assertIn("failures=0", result.stdout)
 
 
+@unittest.skipIf(ON_WINDOWS, POSIX_SKIP)
 @unittest.skipUnless(COMPILER,
                      "no C compiler (cc, clang or gcc) on PATH")
 class NativeRecordContractTests(unittest.TestCase):

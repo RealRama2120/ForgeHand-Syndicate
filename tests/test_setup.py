@@ -467,6 +467,15 @@ class SetupCase(unittest.TestCase):
         self.dll_bytes = (b"stand-in dxgi dll bytes "
                           b"ForgeHand/dxgi-proxy")
         (self.tmp / "dxgi.dll").write_bytes(self.dll_bytes)
+        # The fixture program folder holds a stand-in
+        # forgehand.exe, as the real frozen program folder
+        # does. It matters on Windows: the program folder
+        # is named "forgehand" and the 1.0 data folder was
+        # named "ForgeHand", the same folder on a case
+        # insensitive filesystem, and the exe is one of the
+        # markers that tells the two apart.
+        (self.base / "forgehand.exe").write_bytes(
+            b"stand-in program")
 
     def _stop_temp_guard(self):
         if self._temp_guard is not None:
@@ -642,6 +651,60 @@ class PublicDesktopTests(SetupCase):
         self.assertFalse(self.launcher_for(game).exists())
         self.assertEqual((game / "dxgi.dll").read_bytes(),
                          self.dll_bytes)
+
+class DataDirCollisionTests(unittest.TestCase):
+    """The 1.0 data folder was named "ForgeHand" and the
+    program folder is named "forgehand": on a case
+    insensitive filesystem those are the same folder, so
+    the legacy data folder adoption in default_data_dir
+    must never rename the installed program folder. A
+    folder holding the program (forgehand.exe) or a setup
+    record (forgehand.json) is the program folder, not a
+    1.0 data folder."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(
+            prefix="forgehand-datadir-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.game = self.tmp / "game"
+        self.game.mkdir()
+
+    def test_the_config_name_matches_firstrun(self):
+        from forgehand import handler
+        self.assertEqual(handler.PROGRAM_CONFIG_NAME,
+                         firstrun.CONFIG_NAME)
+
+    def test_a_folder_holding_a_setup_record_is_not_adopted(self):
+        from forgehand.handler import default_data_dir
+        legacy = self.game / "ForgeHand"
+        legacy.mkdir()
+        (legacy / "forgehand.json").write_text("{}")
+        self.assertEqual(default_data_dir(self.game),
+                         self.game / "ForgeHandData")
+        self.assertTrue(legacy.is_dir())
+        self.assertFalse((self.game / "ForgeHandData").exists())
+
+    def test_a_folder_holding_the_program_is_not_adopted(self):
+        from forgehand.handler import default_data_dir
+        legacy = self.game / "ForgeHand"
+        legacy.mkdir()
+        (legacy / "forgehand.exe").write_bytes(b"program")
+        self.assertEqual(default_data_dir(self.game),
+                         self.game / "ForgeHandData")
+        self.assertTrue(legacy.is_dir())
+        self.assertFalse((self.game / "ForgeHandData").exists())
+
+    def test_a_plain_legacy_folder_is_still_adopted(self):
+        from forgehand.handler import default_data_dir
+        legacy = self.game / "ForgeHand"
+        legacy.mkdir()
+        (legacy / "state.bin").write_bytes(b"old state")
+        self.assertEqual(default_data_dir(self.game),
+                         self.game / "ForgeHandData")
+        self.assertEqual(
+            (self.game / "ForgeHandData" / "state.bin")
+            .read_bytes(), b"old state")
+
 
 class SetupTests(SetupCase):
     def test_setup_installs_the_program_and_the_dll(self):

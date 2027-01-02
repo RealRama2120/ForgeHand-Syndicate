@@ -71,6 +71,11 @@ CLEANUP_RECORD_VERSION = 2
 # cannot collide with the program folder in any case.
 DATA_DIR_NAME = "ForgeHandData"
 LEGACY_DATA_DIR_NAME = "ForgeHand"
+# The setup config file's name, written by firstrun next
+# to the program (firstrun.CONFIG_NAME). It is repeated
+# here because firstrun imports this module, not the other
+# way around; a test pins the two names together.
+PROGRAM_CONFIG_NAME = "forgehand.json"
 # The dxgi.dll in the game folder leaves this file in the
 # data folder on the first launch where the ForgeHand
 # program is missing, and only finishes the removal
@@ -582,15 +587,20 @@ def default_data_dir(game_dir) -> Path:
 
     Versions up to 1.0 kept the data in a folder named
     "ForgeHand" inside the game folder. When that folder is
-    there and the new one is not, the old folder is adopted by
-    renaming it, so an existing install keeps its backups,
+    there and the new one is not, the old folder is adopted
+    by renaming it, so an existing install keeps its backups,
     journals and cleanup record. The rename is skipped when
     the old folder holds the deployed program itself (a
-    forgehand.exe file), which is the Vortex collision the
-    rename exists to escape; in that case the new folder is
-    used and the old one is left exactly as it is. If the
-    rename cannot be done, the old folder is used as it is
-    rather than orphaning the state in it.
+    forgehand.exe file) or a setup record (a forgehand.json
+    file), which is the collision the rename exists to
+    escape: the program folder is named "forgehand", and on
+    a case-insensitive filesystem (Windows) that is the
+    same folder as "ForgeHand", so the installed program
+    folder itself can be what this check finds. In that
+    case the new folder is used and the program folder is
+    left exactly as it is. If the rename cannot be done,
+    the old folder is used as it is rather than orphaning
+    the state in it.
     """
     game_dir = Path(game_dir)
     new = game_dir / DATA_DIR_NAME
@@ -598,7 +608,8 @@ def default_data_dir(game_dir) -> Path:
         return new
     legacy = game_dir / LEGACY_DATA_DIR_NAME
     if legacy.is_dir():
-        if (legacy / "forgehand.exe").exists():
+        if (legacy / "forgehand.exe").exists() \
+                or (legacy / PROGRAM_CONFIG_NAME).exists():
             return new
         try:
             os.replace(legacy, new)
