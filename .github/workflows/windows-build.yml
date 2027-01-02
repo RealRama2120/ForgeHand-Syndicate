@@ -121,9 +121,14 @@ jobs:
           # program it runs from, and a record written here
           # would ship in the zip and tell every download the
           # program is already set up for this temp folder.
-          $smoke = "$env:TEMP\fh-smoke-dist"
+          # The copy sits in the workspace, not in a temp
+          # folder, because setup refuses to run from a temp
+          # folder (the run-from-zip guard). The dxgi.dll the
+          # build step made is already next to it, in the
+          # workspace root, where the package layout expects
+          # it: one level up from the program folder.
+          $smoke = "$PWD\fh-smoke-dist"
           Copy-Item -Recurse dist\forgehand $smoke
-          Copy-Item dxgi.dll "$env:TEMP\dxgi.dll"
           $game = "$env:TEMP\fh-smoke-game"
           New-Item -ItemType Directory -Force -Path "$game\dlc_14" | Out-Null
           New-Item -ItemType File -Force -Path "$game\ACS.exe" | Out-Null
