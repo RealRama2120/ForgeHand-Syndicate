@@ -66,6 +66,26 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Build dxgi.dll
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere was not found on this runner" }
+          $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $install) { throw "Visual Studio with the C++ tools was not found on this runner" }
+          Import-Module (Join-Path $install "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $install -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+          # Every C source for the DLL, minus the host test
+          # harness file (fh_os_posix.c is POSIX only and
+          # refuses to compile into anything but the harness).
+          $sources = Get-ChildItem src/native/*.c | Where-Object { $_.Name -notmatch "test" -and $_.Name -notmatch "posix" } | ForEach-Object { $_.FullName }
+          if (-not $sources) { throw "no DLL sources were found under src/native" }
+          $def = (Get-ChildItem src/native/*.def | Select-Object -First 1).FullName
+          if (-not $def) { throw "no .def file was found under src/native" }
+          cl /nologo /LD /O2 /W4 /WX /Fe:dxgi.dll $sources /link /DEF:$def
+          if ($LASTEXITCODE -ne 0) { throw "the dxgi.dll build failed" }
+          Get-Item dxgi.dll
+
       - name: Run the test suite on Windows
         shell: pwsh
         run: |
@@ -91,6 +111,20 @@ jobs:
           dist\forgehand\forgehand.exe --help
           New-Item -ItemType Directory -Force -Path "$env:TEMP\fh-smoke" | Out-Null
           dist\forgehand\forgehand.exe --game "$env:TEMP\fh-smoke" status
+          # The DLL install, end to end: dxgi.dll sits next to
+          # the forgehand folder in the package, as it does in
+          # the release zip, and setup against a stand-in game
+          # folder must land both the DLL and the forgehand
+          # folder in the game folder.
+          Copy-Item dxgi.dll dist\dxgi.dll
+          $game = "$env:TEMP\fh-smoke-game"
+          New-Item -ItemType Directory -Force -Path "$game\dlc_14" | Out-Null
+          New-Item -ItemType File -Force -Path "$game\ACS.exe" | Out-Null
+          New-Item -ItemType File -Force -Path "$game\dlc_14\DataPC_14_dlc.forge" | Out-Null
+          dist\forgehand\forgehand.exe --game "$game" setup
+          if (-not (Test-Path "$game\dxgi.dll")) { throw "setup did not install dxgi.dll into the game folder" }
+          if (-not (Test-Path "$game\forgehand\forgehand.exe")) { throw "setup did not install the forgehand folder into the game folder" }
+          Write-Host "setup installed dxgi.dll and the forgehand folder into the stand-in game folder"
 
       - name: Upload the standalone program
         # actions/upload-artifact v4, pinned the same way.
@@ -108,7 +142,7 @@ jobs:
       - name: Pack the standalone program for release
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
-        run: Compress-Archive -Path dist/forgehand -DestinationPath forgehand-windows.zip
+        run: Compress-Archive -Path dist/forgehand, dxgi.dll -DestinationPath forgehand-windows.zip
 
       - name: Upload the release zip for the publish job
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
@@ -143,7 +177,7 @@ jobs:
             Invoke-RestMethod -Method Delete -Headers $headers -Uri "https://api.github.com/repos/$repo/releases/$($old.id)"
             Invoke-RestMethod -Method Delete -Headers $headers -Uri "https://api.github.com/repos/$repo/git/refs/tags/test-build"
           } catch { }
-          $body = @{ tag_name = "test-build"; name = "ForgeHand for Syndicate: test build"; body = "Standalone Windows build of ForgeHand for Assassin's Creed Syndicate, produced by the Windows build workflow. Download forgehand-windows.zip and unzip it. Then open a command prompt in the unzipped forgehand folder and run the setup command from the README install steps: forgehand.exe --game `"C:\Path\To\Assassin's Creed Syndicate`" setup, with your own game folder path in place of the example. Running forgehand.exe on its own does nothing; it needs a command. Test build; expect rough edges."; prerelease = $true } | ConvertTo-Json
+          $body = @{ tag_name = "test-build"; name = "ForgeHand for Syndicate: test build"; body = "Standalone Windows build of ForgeHand for Assassin's Creed Syndicate, produced by the Windows build workflow. Download forgehand-windows.zip and unzip it. Then open a command prompt in the unzipped forgehand folder and run the setup command from the README install steps: forgehand.exe --game `"C:\Path\To\Assassin's Creed Syndicate`" setup, with your own game folder path in place of the example. Running forgehand.exe on its own runs the setup flow: it looks for the game folder and asks before using it. Test build; expect rough edges."; prerelease = $true } | ConvertTo-Json
           $rel = Invoke-RestMethod -Method Post -Headers $headers -Uri "https://api.github.com/repos/$repo/releases" -Body $body -ContentType "application/json"
           $upload = $rel.upload_url -replace "{\?name,label}", "?name=forgehand-windows.zip"
           Invoke-RestMethod -Method Post -Headers $headers -Uri $upload -InFile forgehand-windows.zip -ContentType "application/zip"
@@ -163,7 +197,7 @@ jobs:
             $old = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$repo/releases/tags/$tag"
             Invoke-RestMethod -Method Delete -Headers $headers -Uri "https://api.github.com/repos/$repo/releases/$($old.id)"
           } catch { }
-          $body = @{ tag_name = $tag; name = "ForgeHand for Syndicate $tag"; body = "ForgeHand for Assassin's Creed Syndicate, version $version. Stable release. Download forgehand-windows.zip and unzip it; no Python needed. Then open a command prompt in the unzipped forgehand folder and run the setup command from the README install steps: forgehand.exe --game `"C:\Path\To\Assassin's Creed Syndicate`" setup, with your own game folder path in place of the example. Running forgehand.exe on its own does nothing; it needs a command. See the README for the full install steps."; prerelease = $false } | ConvertTo-Json
+          $body = @{ tag_name = $tag; name = "ForgeHand for Syndicate $tag"; body = "ForgeHand for Assassin's Creed Syndicate, version $version. Stable release. Download forgehand-windows.zip and unzip it; no Python needed. Then open a command prompt in the unzipped forgehand folder and run the setup command from the README install steps: forgehand.exe --game `"C:\Path\To\Assassin's Creed Syndicate`" setup, with your own game folder path in place of the example. Running forgehand.exe on its own runs the setup flow: it looks for the game folder and asks before using it. See the README for the full install steps."; prerelease = $false } | ConvertTo-Json
           $rel = Invoke-RestMethod -Method Post -Headers $headers -Uri "https://api.github.com/repos/$repo/releases" -Body $body -ContentType "application/json"
           $upload = $rel.upload_url -replace "{\?name,label}", "?name=forgehand-windows.zip"
           Invoke-RestMethod -Method Post -Headers $headers -Uri $upload -InFile forgehand-windows.zip -ContentType "application/zip"
